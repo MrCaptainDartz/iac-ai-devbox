@@ -1,0 +1,62 @@
+---
+# The image every workspace boots. Its recipe lives in `image/workspace/`; this role copies it here,
+# and a script decides whether anything needs rebuilding.
+- name: Install the image builder
+  ansible.builtin.apt:
+    name: buildah
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
+
+- name: Create the image state directory
+  ansible.builtin.file:
+    path: "{{ workspace_image_state_dir }}/src"
+    state: directory
+    owner: root
+    group: root
+    mode: '0755'
+
+- name: Copy the image recipe
+  ansible.builtin.copy:
+    src: "{{ workspace_image_src }}/"
+    dest: "{{ workspace_image_state_dir }}/src/"
+    owner: root
+    group: root
+    mode: '0644'
+  register: workspace_image_recipe
+
+- name: Deploy the image build script
+  ansible.builtin.copy:
+    src: image-build.sh
+    dest: "{{ workspace_image_builder }}"
+    owner: root
+    group: root
+    mode: '0755'
+
+# The script owns the rule: it hashes the recipe and compares it with the manifest of what it built
+# last time. A version bump in the Dockerfile is a different hash, and so is a changed file.
+- name: Build the image if its recipe changed
+  ansible.builtin.command:
+    cmd: >-
+      {{ workspace_image_builder }} {{ workspace_image_mode }}
+      {{ workspace_image_tag }} {{ workspace_image_state_dir }}/src {{ workspace_image_state_dir }}
+  environment:
+    SANDBOX_USER: "{{ sandbox_user_name }}"
+  register: workspace_image_build
+  changed_when: "'building ' in workspace_image_build.stderr | default('')"
+
+# The manifest lives on the VM: a `lookup(..., 'file')` would read the controller's disk and always
+# answer "no manifest" (measured). Read it where it is.
+- name: Read the image manifest
+  ansible.builtin.slurp:
+    src: "{{ workspace_image_state_dir }}/manifest.json"
+  register: workspace_image_manifest
+  failed_when: false
+
+- name: Report the image every new workspace will boot
+  ansible.builtin.debug:
+    msg: >-
+      {{ workspace_image_tag }} ·
+      {{ (workspace_image_manifest.content | default('') | b64decode | from_json).digest
+         if (workspace_image_manifest.content | default('')) else 'no manifest' }}
+      {% if workspace_image_build is changed %}· built now{% else %}· reused (recipe unchanged){% endif %}

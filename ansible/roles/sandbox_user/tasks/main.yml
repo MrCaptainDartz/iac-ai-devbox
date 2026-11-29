@@ -1,0 +1,89 @@
+---
+# The sandbox account: sees KVM, owns microsandbox and the workspaces, reads the forge tokens.
+- name: Create the shared group between the Orca account and the sandbox account
+  ansible.builtin.group:
+    name: "{{ sandbox_user_shared_group }}"
+    state: present
+
+- name: Create the sandbox account's own group
+  ansible.builtin.group:
+    name: "{{ sandbox_user_name }}"
+    state: present
+
+- name: Create the sandbox account
+  ansible.builtin.user:
+    name: "{{ sandbox_user_name }}"
+    comment: "Sandbox runtime account (microsandbox, workspaces, forge tokens)"
+    create_home: true
+    shell: /bin/bash
+    group: "{{ sandbox_user_name }}"
+    groups: "{{ sandbox_user_shared_group }}"
+    append: true
+    state: present
+
+# The Orca account is only a member of the shared group: it can traverse a workspace directory to
+# read the endpoint key, and nothing more.
+- name: Put the Orca account in the shared group
+  ansible.builtin.user:
+    name: "{{ sandbox_user_orca_name }}"
+    groups: "{{ sandbox_user_shared_group }}"
+    append: true
+    state: present
+
+# Traversable by the shared group, and by it alone: the Orca account must reach a workspace's
+# endpoint key, which lives under this home. Everything below it that matters is 0750 on the same
+# group, so the walk stops where the key is.
+- name: Restrict the sandbox account's home
+  ansible.builtin.file:
+    path: "/home/{{ sandbox_user_name }}"
+    state: directory
+    owner: "{{ sandbox_user_name }}"
+    group: "{{ sandbox_user_shared_group }}"
+    mode: '0750'
+
+# KVM belongs to this account alone. The Orca account — and therefore every agent it launches —
+# cannot talk to /dev/kvm at all: a compromised orchestrator cannot start a microVM of its own.
+- name: Give the sandbox account the KVM device
+  ansible.builtin.user:
+    name: "{{ sandbox_user_name }}"
+    groups: kvm
+    append: true
+
+- name: Take the KVM device away from the Orca account
+  ansible.builtin.command:
+    cmd: "gpasswd -d {{ sandbox_user_orca_name }} kvm"
+  register: sandbox_user_kvm_removed
+  changed_when: sandbox_user_kvm_removed.rc == 0
+  failed_when: false
+
+# User units (the SSH endpoint per workspace) run under this account, so linger keeps them across
+# logouts exactly as it does for the Orca runtime.
+- name: Enable lingering for the sandbox account
+  ansible.builtin.command:
+    cmd: "loginctl enable-linger {{ sandbox_user_name }}"
+    creates: "/var/lib/systemd/linger/{{ sandbox_user_name }}"
+  when: sandbox_user_linger | default(true)
+
+# The Orca account may drive the workspace helper, and nothing else. Naming the subcommands matters as
+# much as naming the binary: `exec <instance> -- cat /etc/devbox/<forge>.token` runs as the account
+# that holds the token, so a rule on the bare path made "Orca cannot read the token" false (measured).
+# `exec` is therefore absent — an operator keeps their own `sudo -u {{ sandbox_user_name }}`.
+- name: Let the Orca account drive the workspace helper
+  ansible.builtin.copy:
+    content: |
+      {{ sandbox_user_orca_name }} ALL=({{ sandbox_user_name }}) NOPASSWD: \
+        {{ sandbox_user_helper }} create *, \
+        {{ sandbox_user_helper }} destroy *, \
+        {{ sandbox_user_helper }} suspend *, \
+        {{ sandbox_user_helper }} resume *, \
+        {{ sandbox_user_helper }} serve *, \
+        {{ sandbox_user_helper }} ls, \
+        {{ sandbox_user_helper }} ls --json, \
+        {{ sandbox_user_helper }} prune, \
+        {{ sandbox_user_helper }} prune --apply, \
+        {{ sandbox_user_helper }} doctor
+    dest: /etc/sudoers.d/devbox-workspace
+    owner: root
+    group: root
+    mode: '0440'
+    validate: visudo -cf %s

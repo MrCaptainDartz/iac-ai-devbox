@@ -1,0 +1,42 @@
+#!/bin/bash
+# Local anomaly monitor: detection only, nothing leaves this VM.
+set -u
+CONF={{ dev_audit_config_dir }}
+{% if dev_egress_filter_enabled | default(true) %}
+nft list table inet dev_egress >/dev/null 2>&1 || alert "CRITICAL nft table dev_egress absent (agent zone unfiltered)"
+{% endif %}
+
+# One ss pass. Ephemeral loopback listeners of components already probed by name (the provider's
+# runner, the Orca runtime's internal bridge) are exempted on the loopback only — never in public.
+# By pid: the socket carries the process COMM, and Node names its thread "MainThread".
+ephemeral="$(pgrep -f 'orcad-server\.js|llama-server' | paste -sd'|' - || true)"
+ss -H -tlnp | while read -r _ _ _ addr _ rest; do
+  [ -n "$addr" ] || continue
+  port="${addr##*:}"
+  host="${addr%:*}"
+  case "$host" in
+    127.*|"[::1]"|::1)
+      [ -n "$ephemeral" ] && [[ "$rest" =~ pid=($ephemeral) ]] && continue
+      grep -qx "$port" "$CONF/listeners.expected" || alert "loopback listener not declared: $addr"
+      ;;
+    *)
+      # 22 is the host's sshd; the Orca runtime's pairing port is the one other declared public
+      # surface. It must NEVER appear on the loopback branch above: that would put the runtime
+      # within the agent's reach, and this monitor would be the only thing saying so.
+      case "$port" in
+        22{% if orca_server_enabled | default(false) %} | {{ orca_server_port | default(6768) }}{% endif %}) ;;
+        *) alert "public listener: $addr" ;;
+      esac
+      ;;
+  esac
+done
+
+drops=$(journalctl -q --no-pager --since "$window" -k 2>/dev/null | grep -c 'dev-egress-drop' || true)
+[ "${drops:-0}" -gt 0 ] && alert "$drops kernel egress drops in the last window"
+
+{% if git_broker_enabled | default(false) %}
+refused=$(journalctl -q --no-pager --since "$window" -t git-broker 2>/dev/null | grep -c 'refused' || true)
+[ "${refused:-0}" -gt 0 ] && alert "$refused git relay refusals in the last window"
+{% endif %}
+
+exit 0

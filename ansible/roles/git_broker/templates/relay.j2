@@ -1,0 +1,102 @@
+#!/bin/bash
+# Git broker relay (Ansible Managed).
+#
+# Every authorised key carries a `command=` option that names the forge and the ONE repository that
+# key may reach; sshd runs that command as this account and hands it the client's own request in
+# SSH_ORIGINAL_COMMAND. So this script never interprets what the client asked for: it checks that the
+# request targets the repository of the line, rebuilds it, and re-originates it with the forge's key.
+#
+# A key without those options reaches the refusal below, never a shell — the account's shell is this
+# script, so there is nothing else it could do.
+
+self="$0"
+raw="${2:-}"
+
+refuse() {
+  logger -t git-broker "refused: ${*:0:160}"
+  echo "git-broker: refused" >&2
+  exit 1
+}
+
+forge=""
+repo=""
+
+# sshd runs `<this script> -c '<forced command>'`: the forced command is word-split here, and it is
+# the only place the parameters enter. No globbing: an argument that arrived as a glob stays text.
+if [ "${1:-}" = "-c" ] && [ "${raw%% *}" = "$self" ]; then
+  set -f
+  set -- $raw
+  shift
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --forge) forge="${2:-}"; shift 2 || refuse "missing value for --forge" ;;
+      --repo) repo="${2:-}"; shift 2 || refuse "missing value for --repo" ;;
+      *) refuse "unknown forced-command option: $1" ;;
+    esac
+  done
+  cmd="${SSH_ORIGINAL_COMMAND:-}"
+else
+  refuse "no forced command: this front serves keys, not sessions"
+fi
+
+[ -n "$forge" ] && [ -n "$repo" ] || refuse "forced command without --forge and --repo"
+[ -n "$cmd" ] || refuse "empty request"
+
+# One verb, one repository, no third word: an argument the relay does not model is an argument refused.
+set -f
+set -- $cmd
+verb="${1:-}"
+path="${2:-}"
+case "$verb" in
+  git-upload-pack|git-receive-pack) [ "$#" -eq 2 ] || refuse "arity" ;;
+  git-lfs-authenticate) [ "$#" -eq 3 ] || refuse "arity" ;;
+  *) refuse "verb $verb" ;;
+esac
+
+# git sends the ssh:// path with a leading slash and the scp form without, the suffix is optional;
+# both sides are reduced the same way, then compared. No match, no session.
+canonical() { local p="${1#\'}"; p="${p%\'}"; p="${p#/}"; printf '%s' "${p%.git}"; }
+[ "$(canonical "$path")" = "$(canonical "$repo")" ] \
+  || refuse "repository ${path:0:80} is not the one this key reaches"
+
+# LFS over SSH, exactly as git-lfs specifies it: the client asks where its objects live, the answer
+# is an address plus a header. The header holds the placeholder, so the broker hands out nothing it
+# could leak; the sandbox substitutes the real token towards that host, and only that host.
+if [ "$verb" = "git-lfs-authenticate" ]; then
+  case "${3:-}" in
+    download|upload) ;;
+    *) refuse "lfs operation ${3:-none}" ;;
+  esac
+  case "$forge" in
+{% for forge in git_broker_forges %}
+    {{ forge.name }})
+{% if forge.lfs_base | default('') | length > 0 %}
+      [ -n '{{ git_broker_lfs_placeholder }}' ] || refuse "no placeholder configured for LFS"
+      printf '{"href":"%s/%s/info/lfs","header":{"Authorization":"Basic %s"},"expires_at":"%s"}\n' \
+        '{{ forge.lfs_base | regex_replace('/+$', '') }}' "$repo" \
+        '{{ (git_broker_lfs_placeholder ~ ":") | b64encode }}' \
+        "$(date -u -d '+{{ git_broker_lfs_expiry_seconds }} seconds' +%Y-%m-%dT%H:%M:%SZ)"
+      exit 0
+{% else %}
+      refuse "forge {{ forge.name }} declares no lfs_base: LFS is not served"
+{% endif %}
+      ;;
+{% endfor %}
+    *) refuse "forge ${forge} is not declared" ;;
+  esac
+fi
+
+# The upstream session is re-originated with this forge's key: no credential ever travels down.
+case "$forge" in
+{% for forge in git_broker_forges %}
+  {{ forge.name }})
+    exec ssh -F /dev/null -i {{ git_broker_home }}/.ssh/forge-{{ forge.name }} \
+      -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes \
+      -o UserKnownHostsFile={{ git_broker_known_hosts }} -o SendEnv=GIT_PROTOCOL \
+      -o ClearAllForwardings=yes \
+      -p {{ forge.port | default(22) }} {{ forge.ssh_user | default('git') }}@{{ forge.host }} \
+      "$verb '{{ forge.repo_prefix | default('') }}${repo}'"
+    ;;
+{% endfor %}
+  *) refuse "forge ${forge} is not declared" ;;
+esac

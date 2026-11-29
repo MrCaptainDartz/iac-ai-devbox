@@ -1,0 +1,136 @@
+---
+# tasks file for dev_user
+
+- name: Validate dev_user_name format
+  ansible.builtin.assert:
+    that:
+      - dev_user_name is defined
+      - dev_user_name is string
+      - dev_user_name is match('^[a-z0-9-]+$')
+    fail_msg: "Invalid dev_user_name '{{ dev_user_name }}'. It must contain only lowercase letters, digits, and hyphens."
+    success_msg: "Valid dev_user_name: {{ dev_user_name }}"
+
+- name: Create agent user
+  ansible.builtin.user:
+    name: "{{ dev_user_name }}"
+    comment: "Dev zone account - {{ dev_user_name }}"
+    shell: /bin/bash
+    create_home: true
+    home: "/home/{{ dev_user_name }}"
+    state: present
+
+- name: Ensure agent user home directory has correct ownership and permissions
+  ansible.builtin.file:
+    path: "/home/{{ dev_user_name }}"
+    owner: "{{ dev_user_name }}"
+    group: "{{ dev_user_name }}"
+    mode: '0750'
+    state: directory
+
+- name: Create .ansible/tmp directory for agent user
+  ansible.builtin.file:
+    path: "/home/{{ dev_user_name }}/.ansible/tmp"
+    owner: "{{ dev_user_name }}"
+    group: "{{ dev_user_name }}"
+    mode: '0700'
+    state: directory
+
+- name: Create the endpoint key Orca presents to sandboxes
+  ansible.builtin.command:
+    cmd: "ssh-keygen -q -t ed25519 -N '' -C orca-endpoint -f {{ dev_user_endpoint_key }}"
+    creates: "{{ dev_user_endpoint_key }}"
+  become: true
+  become_user: "{{ dev_name }}"
+
+- name: Keep the endpoint key private to the Orca account
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    owner: "{{ dev_user_name }}"
+    group: "{{ dev_user_name }}"
+    mode: "{{ item.mode }}"
+  loop:
+    - { path: "{{ dev_user_endpoint_key }}", mode: '0600' }
+    - { path: "{{ dev_user_endpoint_key }}.pub", mode: '0644' }
+
+# The orchestrator account gets no sudo at all. The old rule let it restart its own harness unit;
+# that unit no longer exists, and a root-adjacent right nobody needs is surface — the one exception
+# it must have (run the workspace helper as the sandbox account) is declared by `sandbox_user`.
+- name: Remove any sudoers rule left for the orchestrator account
+  ansible.builtin.file:
+    path: "/etc/sudoers.d/{{ dev_user_name }}"
+    state: absent
+
+- name: Check if systemd linger is already enabled for agent user
+  ansible.builtin.stat:
+    path: "/var/lib/systemd/linger/{{ dev_user_name }}"
+  register: dev_user_linger_stat
+
+- name: Enable systemd lingering for agent user
+  ansible.builtin.command:
+    cmd: "loginctl enable-linger {{ dev_user_name }}"
+  when: not dev_user_linger_stat.stat.exists
+  changed_when: not dev_user_linger_stat.stat.exists
+
+- name: Configure .bashrc for agent user
+  ansible.builtin.blockinfile:
+    path: "/home/{{ dev_user_name }}/.bashrc"
+    marker: "# {mark} ANSIBLE MANAGED BLOCK - Agent Environment"
+    block: |
+      # D-Bus and XDG Runtime configuration for systemd user services
+      export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+      if [ -z "$DBUS_SESSION_BUS_ADDRESS" ]; then
+        export DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$(id -u)/bus"
+      fi
+
+      # User local binaries
+      export PATH="$HOME/.local/bin:$PATH"
+    create: true
+    owner: "{{ dev_user_name }}"
+    group: "{{ dev_user_name }}"
+    mode: '0644'
+
+- name: Configure .bash_profile to source .bashrc for login shells
+  ansible.builtin.copy:
+    dest: "/home/{{ dev_user_name }}/.bash_profile"
+    owner: "{{ dev_user_name }}"
+    group: "{{ dev_user_name }}"
+    mode: '0644'
+    content: |
+      # .bash_profile - Executed for login shells
+      if [ -f ~/.bashrc ]; then
+        . ~/.bashrc
+      fi
+
+- name: Create .ssh directory for agent user
+  ansible.builtin.file:
+    path: "/home/{{ dev_user_name }}/.ssh"
+    owner: "{{ dev_user_name }}"
+    group: "{{ dev_user_name }}"
+    mode: '0700'
+    state: directory
+
+- name: Check if admin authorized_keys exists
+  ansible.builtin.stat:
+    path: "/home/{{ ansible_user }}/.ssh/authorized_keys"
+  register: dev_user_admin_keys_stat
+
+- name: Copy authorized_keys from admin user to agent user
+  ansible.builtin.copy:
+    src: "/home/{{ ansible_user }}/.ssh/authorized_keys"
+    dest: "/home/{{ dev_user_name }}/.ssh/authorized_keys"
+    remote_src: true
+    owner: "{{ dev_user_name }}"
+    group: "{{ dev_user_name }}"
+    mode: '0600'
+  when: dev_user_admin_keys_stat.stat.exists
+
+- name: Add custom agent SSH authorized keys
+  ansible.builtin.lineinfile:
+    path: "/home/{{ dev_user_name }}/.ssh/authorized_keys"
+    line: "{{ item }}"
+    create: true
+    owner: "{{ dev_user_name }}"
+    group: "{{ dev_user_name }}"
+    mode: '0600'
+  loop: "{{ dev_user_ssh_keys | default([]) }}"
+  when: dev_user_ssh_keys is defined and (dev_user_ssh_keys | length > 0)

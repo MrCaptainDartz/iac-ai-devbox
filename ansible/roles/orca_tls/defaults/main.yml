@@ -1,0 +1,11 @@
+---
+# TLS termination for the Orca endpoint. `orca serve` has no TLS of its own (measured: no
+# --tls-* flag) but advertises `--pairing-address wss://…` and expects a reverse proxy in front.
+# The certificate is self-signed: the repository holds no CA private key, and a devbox does not
+# justify an external PKI. Ten years, because a rebuild that forces a keychain re-import is how
+# TLS ends up switched off.
+orca_tls_dir: /etc/devbox/tls
+# Outside the repository: a private key next to the code is one `git add -f` or one tarball away
+# from being published, and being gitignored is a promise about `git`, not about copies.
+orca_tls_local_dir: "{{ lookup('env', 'HOME') }}/.config/devbox/tls"
+orca_tls_days: 3650

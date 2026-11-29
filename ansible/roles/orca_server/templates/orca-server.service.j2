@@ -1,0 +1,64 @@
+[Unit]
+Description=Orca runtime server ({{ orca_server_service_name }})
+Documentation=https://orca.dev/docs/cli/reference
+# The agent zone's only egress path is loopback: the filter must be loaded first, or the unit starts
+# in a window where its spawned tools could still reach the network directly.
+After=network-online.target dev-egress.service user-runtime-dir@{{ orca_server_uid.stdout }}.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User={{ orca_server_user }}
+Group={{ orca_server_user }}
+Environment=HOME={{ orca_server_user_home }}
+WorkingDirectory={{ orca_server_user_home }}
+# --json publishes the ready event, pairing URL included, to this unit's journal — measured: without
+# it a headless server has no way to pair a first device.
+# --supervise is deliberately ABSENT: it forces `"pairing":{"available":false,"reason":"hidden"}`
+# ("this supervised server is not writing to a terminal"), and no terminal exists in a unit. systemd
+# already supervises through Restart=always below.
+ExecStart={{ orca_server_bin_link }} serve --port {{ orca_server_local_port }} --bind {{ orca_server_bind }} --pairing-address {{ orca_server_pairing_address }} --json
+Restart=always
+RestartSec=10
+
+# --- Hardening: host files, not the agent's capabilities ---------------------------------------
+# This unit runs model-produced code on purpose. Sandboxing it into uselessness would defeat it;
+# what it must not do is write the system. The set below is what survives that constraint.
+ProtectSystem=strict
+# The real uid, not %U: systemd expands %U in ReadWritePaths to 0 for a system unit (measured — the
+# unit died with "Failed to set up mount namespacing: /run/user/0"), and a missing path fails the
+# mount namespace before the runtime is even executed.
+ReadWritePaths={{ orca_server_user_home }} /run/user/{{ orca_server_uid.stdout }}
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+RestrictSUIDSGID=true
+LockPersonality=true
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+UMask=0027
+# The verification lock (Phase 15) writes its verdicts here: journald's default rate limit would drop
+# them exactly under the flood where they matter. Bounded by the journal's SystemMaxUse, not by loss.
+LogRateLimitIntervalSec=0
+
+# Deliberately absent, each for a measured reason — re-adding one breaks the runtime:
+#   NoNewPrivileges     rootless Podman maps its subuids through newuidmap, a setuid binary: with
+#                       NNP the mapping fails and `podman run` dies. The agents this unit spawns are
+#                       container-first.
+#   PrivateDevices      hides /dev/fuse, which the worktree container's inner engine mounts its
+#                       store on.
+#   ProtectControlGroups  a rootless engine that falls back to the cgroupfs manager writes its
+#                       delegated subtree; a read-only view breaks every `podman run`.
+#   RestrictNamespaces  containers ARE namespaces.
+# Consequence accepted: the runtime tries to unlink a stale `.orcad-stop-request` inside its own
+# distribution directory, which is read-only here (measured: EROFS, logged, harmless — systemd stops
+# it with SIGTERM). Making that directory writable would let the agent rewrite the runtime it runs
+# under, which is the one thing the zone separation exists to prevent.
+#   MemoryDenyWriteExecute  Node's JIT needs write-execute pages.
+
+MemoryMax={{ orca_server_memory_max }}
+TasksMax={{ orca_server_tasks_max }}
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,10 @@
+---
+# defaults file for dev_user
+dev_user_name: "{{ dev_name }}"
+dev_user_ssh_keys: "{{ dev_ssh_keys | default([]) }}"
+# The key Orca presents to a sandbox's SSH endpoint. It lives in the Orca account's home because ssh
+# refuses a private key owned by another account, or one that is group-readable (measured: a 0640
+# key owned by the sandbox account is silently ignored, and the endpoint answers "publickey").
+# One key for all workspaces: msb authorises keys per runtime, not per sandbox, so a key per
+# workspace would add files without adding isolation.
+dev_user_endpoint_key: "/home/{{ dev_name }}/.ssh/endpoint_ed25519"

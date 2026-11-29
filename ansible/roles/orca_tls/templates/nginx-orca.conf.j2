@@ -1,0 +1,26 @@
+# Orca endpoint: TLS in front, plain WebSocket behind. `orca serve` cannot do TLS itself, and the
+# app pairs over wss:// — the certificate is what the Mac validates, so the SAN must carry both the
+# name and the address.
+server {
+    listen {{ orca_server_port }} ssl;
+    listen [::]:{{ orca_server_port }} ssl;
+    server_name {{ orca_server_pairing_name }};
+
+    ssl_certificate     {{ orca_tls_dir }}/{{ orca_server_pairing_name }}.crt;
+    ssl_certificate_key {{ orca_tls_dir }}/{{ orca_server_pairing_name }}.key;
+    ssl_protocols       TLSv1.2 TLSv1.3;
+    ssl_session_cache   shared:orca:1m;
+
+    # The pairing stream and the terminal channels are long-lived and mostly idle: a short read
+    # timeout would drop a workspace that is simply thinking.
+    location / {
+        proxy_pass http://{{ orca_server_bind }}:{{ orca_server_local_port }};
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host $host;
+        proxy_read_timeout 1h;
+        proxy_send_timeout 1h;
+        proxy_buffering off;
+    }
+}

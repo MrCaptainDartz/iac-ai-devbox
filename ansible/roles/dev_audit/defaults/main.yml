@@ -1,0 +1,20 @@
+---
+dev_audit_enabled: "{{ security_hardening_auditd_enabled | default(true) }}"
+dev_audit_dev_name: "{{ dev_name }}"
+dev_audit_config_dir: /etc/dev-audit
+dev_audit_rules_path: /etc/audit/rules.d/60-dev-execve.rules
+dev_audit_monitor_path: /usr/local/sbin/dev-audit-monitor
+dev_audit_monitor_service: dev-audit-monitor
+dev_audit_monitor_interval: 5min
+# The provider's listener: 11434 is Ollama's own port, and a loopback upstream may use another.
+dev_audit_upstream_host: "{{ inference_gateway_upstream_url | default('http://127.0.0.1:11434') | urlsplit('hostname') }}"
+dev_audit_upstream_port: "{{ inference_gateway_upstream_url | default('http://127.0.0.1:11434') | urlsplit('port') | default(11434, true) }}"
+# Loopback ports a healthy deployment may listen on; anything else is an alert.
+dev_audit_expected_ports: >-
+  {{ (['22', '53']
+      + (['11434'] if ollama_enabled | default(true) else [])
+      + ([dev_audit_upstream_port] if dev_audit_upstream_host in ['127.0.0.1', 'localhost', '::1'] else [])
+      + ([inference_gateway_port | default(4000)] if inference_gateway_enabled | default(true) else [])
+      + ([git_broker_ssh_port | default(2222)] if git_broker_enabled | default(false) else [])
+      + (dev_egress_loopback_extra_ports | default([]))
+      + (devbox_workspace_ssh_ports | default([]) if devbox_msb_enabled | default(false) else [])) | map('string') | unique | list }}

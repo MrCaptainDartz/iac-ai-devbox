@@ -1,0 +1,42 @@
+---
+# defaults file for orca_server
+#
+# `orca serve` is the runtime every Orca client (the Mac app, the phone) pairs with: it owns the
+# projects, the worktrees, the terminals and the agent processes. It runs under the AGENT uid —
+# it executes model-produced code by design — never under the trust zone, and it holds no secret.
+orca_server_enabled: false
+orca_server_user: "{{ dev_name }}"
+orca_server_user_home: "/home/{{ orca_server_user }}"
+orca_server_port: 6768
+
+# The server-only release: a tarball with the bundled Node and the `orcad` runtime, verified against
+# the checksum file published next to it. The desktop AppImage is a different artifact and is not
+# installed here. Relevé le 11/11/2026 : v1.4.259, asset `orca-server-linux-x64.tar.gz`.
+orca_server_version: "1.4.282"
+orca_server_archive_url: "https://github.com/stablyai/orca/releases/download/v{{ orca_server_version }}/orca-server-linux-x64.tar.gz"
+orca_server_checksums_url: "https://github.com/stablyai/orca/releases/download/v{{ orca_server_version }}/orca-server-sha256sums.txt"
+orca_server_root: /opt/orca-server
+# The launcher resolves its own root through `readlink -f $self`, so a symlink is enough.
+orca_server_binary: "{{ orca_server_root }}/orca-server-{{ orca_server_version }}-linux-x64/bin/orca-ide"
+orca_server_bin_link: /usr/local/bin/orca-ide
+orca_server_service_name: orca-server
+
+# `orca serve` knows `--bind` (measured), so the runtime itself listens on loopback and nginx —
+# with a certificate the Mac trusts — is the only thing facing the LAN. UFW stays as a second,
+# independent filter: the endpoint port is the only one it opens.
+orca_server_bind: 127.0.0.1
+# Behind the proxy. Not reachable from anywhere else, by construction.
+orca_server_local_port: 6769
+# The name the pairing link advertises. A name, not an address: the VM can be rebuilt with another
+# IP without reissuing the certificate the Mac has imported. The real value belongs to the deployment
+# (group_vars), not to the role: a default carrying one site's domain is a default that lies elsewhere.
+orca_server_pairing_name: devbox.local
+# What the app dials: wss, because the device token must not travel in clear on the LAN.
+orca_server_pairing_address: "wss://{{ orca_server_pairing_name }}:{{ orca_server_port }}"
+
+# Where the project checkouts live. Orca creates worktrees next to them; the unit needs write access.
+orca_server_repos_root: "{{ orca_server_user_home }}/projects"
+# Worktree containers (Phase 14) need the agent's runtime dir and its subuid mapping, so this unit
+# cannot carry hardening that forbids them. See templates/orca-server.service.j2 for the reasons.
+orca_server_memory_max: "80%"
+orca_server_tasks_max: 4096

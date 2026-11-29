@@ -1,0 +1,457 @@
+#!/bin/bash
+# devbox-workspace (Ansible Managed) — one task, one clone, one microVM, one relay key.
+#
+# A workspace exists for exactly one job: take a commit, give it a microVM of its own, and let an
+# agent propose work from it. Everything the agent needs is inside the VM; everything that gives
+# power stays here — the relay's account key, the forge's API token (handed to msb as an
+# environment reference, never inlined), and the sandbox's own key, which opens the relay for one
+# repository and nothing else.
+#
+# Orca's recipe calls `create` and `destroy`; an operator calls the rest. `create` and `resume`
+# print the connection JSON on stdout, alone: everything else goes to stderr.
+set -euo pipefail
+
+MSB={{ devbox_msb_binary | quote }}
+IMAGE={{ devbox_workspace_image | quote }}
+ROOT={{ devbox_workspace_root | quote }}
+BASE={{ devbox_workspace_ssh_port_base }}
+SPAN={{ devbox_workspace_ssh_port_span }}
+DOCKER_GB={{ devbox_workspace_docker_disk_gb }}
+MEMORY_MB={{ devbox_workspace_memory_mb }}
+RELAY_HOST=127.0.0.1
+RELAY_PORT={{ git_broker_ssh_port | default(2222) }}
+RELAY_KNOWN_HOSTS=/etc/devbox/relay_known_hosts
+RELAY_KEY_HELPER={{ devbox_relay_key_helper | quote }}
+# Where sandboxes reach the host's loopback services, from inside the guest.
+HOST_ALIAS=host.microsandbox.internal
+TOKEN_DIR=/etc/devbox
+# The harness defaults and one JSON delta per profile, both deployed by Ansible. A profile is a
+# mount, not an image: the same sandbox with two packages instead of three does not deserve a second
+# artefact to rebuild and pin.
+PI_DIR=/etc/devbox/pi
+# The placeholder msb substitutes for the forge token; the sandbox sees this literal, nothing more.
+SECRET_ENV=FORGE_TOKEN
+export MSB_LIBKRUNFW_PATH={{ devbox_msb_libkrunfw | quote }}
+
+# Never inherit a working directory we may not be able to read back: `find` and `git` report that as
+# a failure, and under `set -e` a failure in a command substitution is an exit.
+cd /
+
+# `systemctl --user` needs the runtime directory: a sudo or a bare ssh does not always carry it.
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+
+say() { printf 'devbox-workspace: %s\n' "$*" >&2; }
+die() { printf 'devbox-workspace: %s\n' "$1" >&2; exit "${2:-1}"; }
+
+# A creation is all-or-nothing. The steps are ordered so that the key is registered before anything
+# depends on it, and this trap undoes them in reverse: a clone the forge refuses, a commit that is
+# not there, a port that is gone, a microVM that will not boot — none of them may leave a relay
+# line, a directory or a sandbox behind. Removal is idempotent, so the explicit cleanups inside the
+# steps may run too.
+ROLLBACK=0
+MADE_DIR=""
+MADE_PARENTS=""
+MADE_SESSION=""
+MADE_SANDBOX=""
+rollback() {
+  local rc=$?
+  trap - EXIT
+  [ "$ROLLBACK" = 1 ] || return 0
+  say "rolling back (exit $rc)"
+  if [ -n "$MADE_SANDBOX" ]; then
+    "$MSB" stop "$MADE_SANDBOX" >/dev/null 2>&1 || true
+    "$MSB" rm -f "$MADE_SANDBOX" >/dev/null 2>&1 || say "warning: sandbox $MADE_SANDBOX may remain"
+  fi
+  if [ -n "$MADE_SESSION" ]; then
+    sudo -n "$RELAY_KEY_HELPER" rm "$MADE_SESSION" >/dev/null 2>&1 \
+      || say "warning: relay line for $MADE_SESSION may remain"
+  fi
+  if [ -n "$MADE_DIR" ]; then rm -rf "$MADE_DIR"; fi
+  # The parents are ours too: an empty <owner>/<repo>/ tree left behind is still a leftover.
+  for parent in $MADE_PARENTS; do rmdir "$parent" 2>/dev/null || true; done
+  say "rolled back: no key, no directory, no sandbox"
+  exit "$rc"
+}
+trap rollback EXIT
+usage() {
+  cat >&2 <<'USAGE'
+usage: devbox-workspace create --forge <name> --repo <owner/name> --branch <name> --sha <commit> --instance <slug>
+                                [--profile <name>] [--allow <target>]...
+       devbox-workspace destroy <instance>
+       devbox-workspace suspend <instance> | resume <instance>
+       devbox-workspace ls [--json] | prune [--apply] | doctor
+       devbox-workspace exec <instance> -- <command...>
+USAGE
+  exit 2
+}
+
+# --- small helpers ---------------------------------------------------------------------------
+
+# owner/name only: this string ends up in a `command=` line, so it must not be able to leave it.
+repo_ok() { [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; }
+instance_ok() { [[ "$1" =~ ^[a-z0-9][a-z0-9-]{0,31}$ ]]; }
+sha_ok() { [[ "$1" =~ ^[0-9a-f]{7,40}$ ]]; }
+
+forge_exists() { [ -r "$TOKEN_DIR/$1.token" ] || grep -qxF "$1" /etc/git-broker/forges 2>/dev/null; }
+forge_host() {
+  # The sandbox talks to the forge over HTTPS; the relay knows the SSH side. One line per forge:
+  # `name host port ssh_user`.
+  awk -v want="$1" '$1 == want { print $2; exit }' /etc/devbox/forges.detail 2>/dev/null
+}
+# `find … | head -1` under `pipefail` kills the script with SIGPIPE: one `-quit`, no pipe.
+find_instance() { find "$ROOT" -mindepth 3 -maxdepth 3 -type d -name "$1" -print -quit 2>/dev/null || true; }
+
+meta_get() { jq -r "$1" "$2/meta.json"; }
+
+port_free() { [ -z "$(ss -H -ltn "sport = :$1" 2>/dev/null)" ]; }
+
+pick_port() {
+  local p
+  for ((p = BASE; p < BASE + SPAN; p++)); do
+    if port_free "$p" && ! jq -e --argjson p "$p" 'select(.port == $p)' "$ROOT"/*/*/*/meta.json >/dev/null 2>&1; then
+      printf '%s' "$p"; return 0
+    fi
+  done
+  die "no free SSH port in $BASE-$((BASE + SPAN - 1))" 4
+}
+
+json_connection() {
+  local dir="$1"
+  jq -n \
+    --arg port "$(meta_get .port "$dir")" \
+    --arg root "$(meta_get .projectRoot "$dir")" \
+    --arg key "$(meta_get .keyFile "$dir")" \
+    '{schemaVersion: 2,
+      checkoutMode: "provisioned-root",
+      connection: {type: "ssh", host: "{{ devbox_workspace_public_host }}", port: ($port | tonumber),
+                   username: "root", identityFile: $key, identitiesOnly: true},
+      projectRoot: $root}'
+}
+
+# --- create ----------------------------------------------------------------------------------
+
+cmd_create() {
+  local forge="" repo="" branch="" sha="" instance="" profile="default"
+  local -a allows=()
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --forge) forge="${2:-}"; shift 2 ;;
+      --repo) repo="${2:-}"; shift 2 ;;
+      --branch) branch="${2:-}"; shift 2 ;;
+      --sha) sha="${2:-}"; shift 2 ;;
+      --instance) instance="${2:-}"; shift 2 ;;
+      --profile) profile="${2:-}"; shift 2 ;;
+      --allow) allows+=("${2:-}"); shift 2 ;;
+      *) die "unknown create option: $1" 2 ;;
+    esac
+  done
+  [ -n "$forge" ] && [ -n "$repo" ] && [ -n "$sha" ] && [ -n "$instance" ] || usage
+  instance_ok "$instance" || die "instance must match [a-z0-9][a-z0-9-]*" 2
+  repo_ok "$repo" || die "repo must be owner/name (letters, digits, '.', '_', '-')" 2
+  sha_ok "$sha" || die "sha must be 7 to 40 lowercase hex characters" 2
+  forge_exists "$forge" || die "forge '$forge' is not declared" 2
+  case "$profile" in
+    default) ;;
+    *) [ -r "$PI_DIR/profiles/$profile.json" ] || die "unknown profile: $profile" 2 ;;
+  esac
+  # One target per flag. A comma or an `@` inside the value would be a second rule — `deny@…` or a
+  # target of the operator's choosing — so it is refused rather than escaped: the caller says what it
+  # wants, one target at a time.
+  local target
+  for target in ${allows[@]+"${allows[@]}"}; do
+    case "$target" in
+      ""|*[@,]*|*" "*) die "--allow takes one target (IP, CIDR, domain or group), no ',' or '@': '$target'" 2 ;;
+    esac
+  done
+
+  # The branch keeps the name the recipe gave it: it is what a reviewer reads in the forge and what
+  # Orca shows in its sidebar, and a prefix here would desynchronise the three. Empty means the
+  # recipe has no opinion, and the task gets `task`.
+  branch="${branch:-task}"
+  branch="$(printf '%s' "$branch" | tr -c 'A-Za-z0-9._/-' '-')"
+  local owner="${repo%%/*}" name="${repo#*/}"
+  local dir="$ROOT/$owner/$name/$instance"
+
+  if [ -f "$dir/meta.json" ]; then
+    say "instance $instance already exists, replaying"
+    env "$SECRET_ENV=$(cat "$TOKEN_DIR/$forge.token")" "$MSB" start "$instance" >/dev/null 2>&1 || true
+    systemctl --user start "devbox-workspace@$instance" >/dev/null 2>&1 || true
+    json_connection "$dir"
+    return 0
+  fi
+
+  # A port is the one resource that can be exhausted before anything is created: take it first, so a
+  # full range fails before a key or a microVM exists.
+  local port; port="$(pick_port)"
+  mkdir -p "$dir/.devbox" "$ROOT/$owner/$name"
+  # The walk from the root to the endpoint key is open to the shared group, and stops there: the
+  # clone below stays private to this account.
+  chgrp {{ devbox_shared_group }} "$ROOT/$owner" "$ROOT/$owner/$name" "$dir" "$dir/.devbox"
+  chmod 0750 "$ROOT/$owner" "$ROOT/$owner/$name" "$dir" "$dir/.devbox"
+  ROLLBACK=1; MADE_DIR="$dir"; MADE_PARENTS="$ROOT/$owner/$name $ROOT/$owner"
+  # One key here — the sandbox presents it to the relay, for git. The endpoint key is Orca's own and
+  # lives in its home: ssh refuses a private key another account owns.
+  local key="$dir/.devbox/id_ed25519" clone="$dir/repo"
+
+  # 1. The key this task will hold: it opens the relay, for this repository, and nothing else.
+  ssh-keygen -q -t ed25519 -N '' -C "devbox-session:$instance" -f "$key"
+  MADE_SESSION="$instance"
+  sudo -n "$RELAY_KEY_HELPER" add "$instance" "$forge" "$repo.git" "$key.pub" >&2 \
+    || die "could not register the session key" 3
+
+  # 2. The clone, through the relay, with the session key: the forge decides, here, whether this
+  #    commit is reachable at all.
+  local ssh_cmd="ssh -i $key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$RELAY_KNOWN_HOSTS -p $RELAY_PORT"
+  GIT_LFS_SKIP_SMUDGE=1 GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="$ssh_cmd" \
+    git clone --quiet "ssh://git-broker@$RELAY_HOST:$RELAY_PORT/$repo.git" "$clone" >&2 \
+    || die "clone failed: the forge refused, or the relay did" 3
+  git -C "$clone" cat-file -e "$sha^{commit}" 2>/dev/null \
+    || GIT_SSH_COMMAND="$ssh_cmd" git -C "$clone" fetch --quiet origin "$sha" >&2 \
+    || die "commit $sha is not in this repository" 3
+  # Orca may read the clone (it shows diffs); nobody else may, and it never writes it.
+  chgrp {{ devbox_shared_group }} "$clone"
+  chmod 0750 "$clone"
+  git -C "$clone" checkout --quiet -B "$branch" "$sha"
+  # Hooks are a host-side execution path: the clone is shared read-write, so the cheapest rail is a
+  # hooks path that does not exist. (msb 0.7.16 has no read-only mount — measured.)
+  git -C "$clone" config core.hooksPath /nonexistent-hooks
+
+  # 3. What the sandbox needs to reach the relay: an alias, the placeholder key, a pinned host key.
+  local sb="$dir/.devbox"
+  sed "s|^\[$RELAY_HOST\]:$RELAY_PORT|[$HOST_ALIAS]:$RELAY_PORT|" "$RELAY_KNOWN_HOSTS" > "$sb/known_hosts"
+  # A non-default profile is the default settings plus a delta, merged here so the image stays one
+  # artefact. `packages` are unioned (an overlay adds, it does not replace); everything else follows
+  # the overlay.
+  local settings_mount=()
+  if [ "$profile" != default ]; then
+    jq -s '.[0] as $base | .[1] as $over
+           | ($base * $over)
+           | .packages = ((($base.packages // []) + ($over.packages // [])) | unique)' \
+      "$PI_DIR/settings.json" "$PI_DIR/profiles/$profile.json" > "$sb/settings.json" \
+      || die "could not merge the '$profile' profile" 3
+    chmod 0600 "$sb/settings.json"
+    settings_mount=(--mount-file "$sb/settings.json:/root/.pi/agent/settings.json")
+  fi
+
+  cat > "$sb/ssh_config" <<CONF
+Host git-broker
+    HostName $HOST_ALIAS
+    Port $RELAY_PORT
+    User git-broker
+    IdentityFile ~/.ssh/id_ed25519
+    IdentitiesOnly yes
+    UserKnownHostsFile ~/.ssh/known_hosts
+    StrictHostKeyChecking yes
+CONF
+
+  # 4. The microVM. Network: public HTTPS, the relay and the gateway by name, this forge's API, DNS.
+  #    Everything else is denied, including the LAN — the host filter would drop it anyway.
+  local rules="allow@public:tcp:443,allow@host:tcp:{{ inference_gateway_port | default(4000) }},allow@host:tcp:$RELAY_PORT,allow@dns"
+  local fhost; fhost="$(forge_host "$forge" || true)"
+  [ -n "$fhost" ] || die "forge '$forge' has no host in /etc/devbox/forges.detail" 3
+  rules="$rules,allow@$fhost:tcp:443"
+  # Opt-in, per workspace, decided by whoever creates it — a bot, or an operator picking the
+  # `internal` recipe. Enforced by the msb runtime, outside the guest: the agent cannot lift it.
+  for target in ${allows[@]+"${allows[@]}"}; do
+    rules="$rules,allow@$target"
+  done
+
+  local secret_args=()
+  secret_args+=(--secret "$SECRET_ENV:passthrough=$HOST_ALIAS@$fhost")
+  secret_args+=(--secret-violation-action block-and-log)
+
+  env "$SECRET_ENV=$(cat "$TOKEN_DIR/$forge.token")" "$MSB" create "$IMAGE" --name "$instance" \
+    --mount-dir "$clone:$clone" \
+    --mount-owned /var/lib/docker:kind=disk,size="${DOCKER_GB}"G \
+    --mount-file "$key:/root/.ssh/id_ed25519" \
+    --mount-file "$sb/known_hosts:/root/.ssh/known_hosts" \
+    --mount-file "$sb/ssh_config:/root/.ssh/config" \
+    "${settings_mount[@]}" \
+    --net-default-egress deny --net-rule "$rules" \
+    --dns-nameserver 127.0.0.53 --no-dns-rebind-protection \
+    --tls-intercept \
+    "${secret_args[@]}" \
+    --memory "${MEMORY_MB}M" >&2 || die "msb create failed" 3
+  MADE_SANDBOX="$instance"
+
+  # msb has no `--workdir`, and the guest starts in the image's WORKDIR (/workspace), which is empty:
+  # the clone lives at its host path, so one path means the same thing on both sides. Point the
+  # starting directory at it, or a shell lands beside the repository (`git status` → ENOENT, measured).
+  # No stdin either: `msb exec` reads it, and this helper is often run from a script (measured).
+  "$MSB" exec "$instance" -- sh -c "rmdir /workspace 2>/dev/null; ln -sfn '$clone' /workspace" </dev/null >&2 \
+    || say "warning: /workspace does not point at the clone in $instance"
+
+  # 5. Orca dials this endpoint with its own key, authorised once for the whole runtime by the role:
+  # msb authorises per runtime, not per sandbox, so a key per workspace would add files and nothing
+  # else.
+  # The image a task ran on is part of what its result means: a `verify.sh` verdict is comparable to
+  # another only if both saw the same tools. Recorded here, digest included.
+  local image_digest
+  # No early `exit` in the reader: msb aborts on a closed pipe (measured: 134, broken pipe).
+  image_inspect="$("$MSB" image inspect "$IMAGE" 2>/dev/null || true)"
+  image_digest="$(printf '%s\n' "$image_inspect" | awk '$1 == "Digest:" { d = $2 } END { print d }')"
+  jq -n --arg repo "$repo" --arg forge "$forge" --arg branch "$branch" \
+        --arg sha "$sha" --arg instance "$instance" --arg port "$port" \
+        --arg root "$clone" --arg key "{{ devbox_orca_endpoint_key }}" --arg dir "$dir" \
+        --arg image "$IMAGE" --arg image_digest "${image_digest:-unknown}" --arg profile "$profile" \
+        --arg created "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+        --argjson net "$(printf '%s\n' ${allows[@]+"${allows[@]}"} | jq -R . | jq -s 'map(select(length > 0))')" \
+        '{repo: $repo, forge: $forge, branch: $branch, sha: $sha, instance: $instance,
+          port: ($port | tonumber), projectRoot: $root, keyFile: $key, dir: $dir,
+          created: $created, image: $image, imageDigest: $image_digest, profile: $profile,
+          net: $net}' \
+    > "$dir/meta.json"
+
+  # The image has no systemd (PID 1 is msb's init), so what a workspace expects to find running is
+  # started here: dockerd, on the private disk msb mounted for it. Best effort — a task that does not
+  # need containers must not fail because of them.
+  "$MSB" exec "$instance" -- /usr/local/bin/devbox-warmup </dev/null >&2 \
+    || say "warning: the container runtime did not start in $instance (agent can retry: devbox-warmup)"
+
+  systemctl --user start "devbox-workspace@$instance" >&2 || {
+    journalctl --user -u "devbox-workspace@$instance" -n 20 >&2 || true
+    die "the SSH endpoint unit did not start" 3
+  }
+  sleep 1
+  systemctl --user is-active --quiet "devbox-workspace@$instance" \
+    || { journalctl --user -u "devbox-workspace@$instance" -n 20 >&2 || true; die "the SSH endpoint is not up" 3; }
+  ROLLBACK=0
+  json_connection "$dir"
+}
+
+# --- the rest --------------------------------------------------------------------------------
+
+cmd_destroy() {
+  local instance="${1:-}"
+  [ -n "$instance" ] || usage
+  local dir; dir="$(find_instance "$instance")"
+  [ -n "$dir" ] || { say "unknown instance: $instance"; exit 0; }
+
+  # Destructive on purpose. A workspace is one task's attempt, and its result is what reaches the
+  # forge: keeping a copy of every abandoned attempt is a lifecycle to maintain (age, disk, prune
+  # policy) for work that was, by definition, not pushed. What we owe the caller is to SAY what goes.
+  local dirty unpushed stashed
+  dirty="$(git -C "$dir/repo" status --porcelain 2>/dev/null || true)"
+  unpushed="$(git -C "$dir/repo" log --branches --not --remotes --oneline 2>/dev/null || true)"
+  stashed="$(git -C "$dir/repo" stash list 2>/dev/null || true)"
+  if [ -n "$dirty" ] || [ -n "$unpushed" ] || [ -n "$stashed" ]; then
+    say "destroying $instance: discarding $(printf '%s\n' "$dirty" | grep -c . ) changed file(s),"
+    say "  $(printf '%s\n' "$unpushed" | grep -c .) unpushed commit(s) and $(printf '%s\n' "$stashed" | grep -c .) stash(es) from $dir/repo"
+  fi
+
+  systemctl --user stop "devbox-workspace@$instance" >/dev/null 2>&1 || true
+  "$MSB" stop "$instance" >/dev/null 2>&1 || true
+  "$MSB" rm -f "$instance" >/dev/null 2>&1 || true
+  sudo -n "$RELAY_KEY_HELPER" rm "$instance" >&2 || say "warning: the relay key was already gone"
+  rm -rf "$dir"
+  # An empty <owner>/<repo>/ tree is a leftover with the same shape as a workspace: remove it too.
+  rmdir "$(dirname "$dir")" 2>/dev/null || true
+  rmdir "$(dirname "$(dirname "$dir")")" 2>/dev/null || true
+  say "$instance destroyed"
+}
+
+cmd_suspend() {
+  local instance="${1:-}"; [ -n "$instance" ] || usage
+  "$MSB" pause "$instance" >&2
+  systemctl --user stop "devbox-workspace@$instance" >/dev/null 2>&1 || true
+  say "$instance suspended"
+}
+
+cmd_resume() {
+  local instance="${1:-}"; [ -n "$instance" ] || usage
+  local dir; dir="$(find_instance "$instance")"
+  [ -n "$dir" ] || die "unknown instance: $instance"
+  local forge; forge="$(meta_get .forge "$dir")"
+  env "$SECRET_ENV=$(cat "$TOKEN_DIR/$forge.token")" "$MSB" resume "$instance" >&2
+  systemctl --user start "devbox-workspace@$instance" >&2
+  json_connection "$dir"
+}
+
+cmd_ls() {
+  local json="${1:-}"
+  [ "$json" = "--json" ] && printf '[' && local first=1
+  local meta dir state
+  for meta in "$ROOT"/*/*/*/meta.json; do
+    [ -e "$meta" ] || continue
+    dir="$(dirname "$meta")"
+    state="$("$MSB" list 2>/dev/null | awk -v n="$(meta_get .instance "$dir")" '$1 == n { print $3 }')"
+    [ -n "$state" ] || state="missing"
+    if [ "$json" = "--json" ]; then
+      [ "$first" = 1 ] || printf ','; first=0
+      jq -c --arg state "$state" '. + {state: $state}' "$meta"
+    else
+      printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+        "$(meta_get .instance "$dir")" "$(meta_get .forge "$dir")" "$(meta_get .repo "$dir")" \
+        "$(meta_get .branch "$dir")" "$(meta_get .port "$dir")" "$(meta_get .profile "$dir")" \
+        "$(meta_get '(.net // []) | join(",") | if . == "" then "none" else . end' "$dir")" "$state"
+    fi
+  done
+  [ "$json" = "--json" ] && printf ']\n'
+  return 0
+}
+
+cmd_prune() {
+  local apply="${1:-}"
+  # One kind of stale state exists: a relay line whose instance directory is gone (a destroy killed
+  # mid-way, or a directory removed by hand). Everything else lives in the instance directory and
+  # dies with it.
+  while IFS=$'\t' read -r instance _repo; do
+    [ -n "${instance:-}" ] || continue
+    if [ -z "$(find_instance "$instance")" ]; then
+      say "stale relay session: $instance"
+      if [ "$apply" = "--apply" ]; then
+        sudo -n "$RELAY_KEY_HELPER" rm "$instance" >&2
+      fi
+    fi
+  done < <(sudo -n "$RELAY_KEY_HELPER" list 2>/dev/null || true)
+  [ "$apply" = "--apply" ] || say "dry run: pass --apply to remove what is listed above"
+}
+
+cmd_doctor() {
+  local rc=0
+  say "runtime:"
+  "$MSB" doctor 2>&1 | sed 's/^/  /' >&2 || rc=3
+  say "relay:"
+  if timeout 3 bash -c "exec 3<>/dev/tcp/$RELAY_HOST/$RELAY_PORT" 2>/dev/null; then
+    say "  127.0.0.1:$RELAY_PORT answers"
+  else
+    say "  127.0.0.1:$RELAY_PORT does NOT answer"; rc=3
+  fi
+  say "forges:"
+  for f in "$TOKEN_DIR"/*.token; do
+    [ -e "$f" ] || continue
+    say "  $(basename "$f" .token): token present"
+  done
+  say "image:"
+  "$MSB" images 2>/dev/null | grep -q "$IMAGE" && say "  $IMAGE present" || say "  $IMAGE missing (pull it once)"
+  exit "$rc"
+}
+
+cmd_exec() {
+  local instance="${1:-}"; shift || usage
+  [ "${1:-}" = "--" ] && shift
+  [ -n "$instance" ] && [ "$#" -gt 0 ] || usage
+  exec "$MSB" exec "$instance" -- "$@"
+}
+
+case "${1:-}" in
+  create)  shift; cmd_create "$@" ;;
+  destroy) shift; cmd_destroy "$@" ;;
+  suspend) shift; cmd_suspend "$@" ;;
+  resume)  shift; cmd_resume "$@" ;;
+  ls)      shift; cmd_ls "$@" ;;
+  prune)   shift; cmd_prune "$@" ;;
+  doctor)  cmd_doctor ;;
+  exec)    shift; cmd_exec "$@" ;;
+  serve)
+    # Internal, for the unit: the endpoint Orca dials, and nothing else.
+    instance="${2:-}"; [ -n "$instance" ] || usage
+    dir="$(find_instance "$instance")"
+    [ -n "$dir" ] || die "unknown instance: $instance"
+    # The endpoint must be reachable from where Orca runs, which is not this host: bind the LAN
+    # address (`0.0.0.0` would also answer on any interface added later), and let the host firewall
+    # decide who may knock — only the workspace range is open.
+    exec "$MSB" ssh serve "$instance" --host {{ devbox_workspace_ssh_host | quote }} \
+      --port "$(meta_get .port "$dir")" ;;
+  *) usage ;;
+esac

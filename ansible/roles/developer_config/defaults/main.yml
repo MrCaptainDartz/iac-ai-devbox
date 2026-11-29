@@ -1,0 +1,9 @@
+---
+# defaults file for developer_config
+developer_config_vim_enabled: true
+developer_config_git_enabled: true
+# Where git looks for hooks when nothing else says otherwise: an empty directory. The host runs no
+# hook, whatever a repository's working tree contains — the sandbox prevents writing .git/hooks, and
+# this covers everything else (Orca's git, the operator's, a repo whose config sets its own path is
+# the one case a system default cannot stop).
+developer_config_git_hooks_path: /usr/share/dev-no-git-hooks

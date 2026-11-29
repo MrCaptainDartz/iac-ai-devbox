@@ -1,0 +1,67 @@
+# macOS noise
+.DS_Store
+
+# Local .terraform directories
+.terraform/
+
+# .tfstate files
+*.tfstate
+*.tfstate.*
+
+# Crash log files
+crash.log
+crash.*.log
+
+# Exclude all .tfvars files, which are likely to contain sensitive data, such as
+# password, private keys, and other secrets. These should not be part of version 
+# control as they are data points which are potentially sensitive and subject 
+# to change depending on the environment.
+*.tfvars
+*.tfvars.json
+
+# Ignore override files as they are usually used to override resources locally and so
+# are not checked in
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+
+# Ignore transient lock info files created by terraform apply
+.terraform.tfstate.lock.info
+
+# Include override files you do wish to add to version control using negated pattern
+# !example_override.tf
+
+# Include tfplan files to ignore the plan output of command: terraform plan -out=tfplan
+# example: *tfplan*
+
+# Ignore CLI configuration files
+.terraformrc
+terraform.rc
+
+#Ignore lock files
+.terraform.lock.hcl
+
+# Ansible
+ansible/inventory/inventory.yml
+ansible/group_vars/all.yml
+
+# Git broker: the deployment key, the forge token, a front's authority, what the play publishes
+ansible/*.key
+ansible/*.token
+ansible/*.pem
+ansible/files/*.key
+ansible/files/*.pub
+ansible/files/*.token
+ansible/output/
+
+# Python bytecode (the L7 egress proxy ships an addon)
+__pycache__/
+*.pyc
+
+# The deployment's own PKI: the forge's internal root CA is delivered here, not committed.
+ansible/files/*.pem
+ansible/files/*.crt
+# Self-signed TLS material for the Orca endpoint, generated once and kept across VM rebuilds
+# (a re-import into the Mac keychain after each `tofu destroy` is the friction that kills TLS).
+ansible/files/devbox-tls/

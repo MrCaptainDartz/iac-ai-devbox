@@ -1,0 +1,117 @@
+#!/bin/bash
+# devbox-relay-key (Ansible Managed) — the only writer of the broker's authorised keys.
+#
+# A workspace exists as one line in that file: the fake key its sandbox holds, the forge that key
+# reaches, and the ONE repository it may push to. Nothing here decides what the forge allows — the
+# forge does, through the account key's own permissions. This helper only writes and removes the
+# association, because the file lives in another account's home and a sandbox must never touch it.
+#
+#   devbox-relay-key add <instance> <forge> <repo> <pubkey-file>
+#   devbox-relay-key rm  <instance>
+#   devbox-relay-key list
+set -euo pipefail
+
+KEYS="{{ git_broker_home }}/.ssh/authorized_keys"
+FORGES="{{ git_broker_config_dir }}/forges"
+SESSIONS="{{ git_broker_home }}/sessions"
+LOCK="{{ git_broker_home }}/.ssh/.authorized_keys.lock"
+RELAY="{{ git_broker_relay }}"
+MARKER="devbox:"
+
+die() { echo "devbox-relay-key: $*" >&2; exit 1; }
+
+[ "$(id -u)" -eq 0 ] || die "this helper writes another account's keys: run it as root"
+
+usage() { sed -n '3,8p' "$0" | sed 's/^# \?//'; exit 2; }
+
+# One shape only, and it is a shape that cannot leave the `command=` string: no quotes, no spaces,
+# no semicolons. A repository or an instance that fails this is refused, not escaped.
+instance_ok() { [[ "$1" =~ ^[a-z0-9][a-z0-9-]{0,31}$ ]]; }
+repo_ok()     { [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; }
+forge_ok()    { grep -qxF "$1" "$FORGES" 2>/dev/null; }
+
+rebuild() {
+  # Drop ours, keep whatever else is in the file, add the current set, and replace atomically:
+  # a session that authenticates during the rewrite sees either the old file or the new one.
+  local tmp
+  tmp="$(mktemp "$KEYS.XXXXXX")"
+  grep -v " $MARKER" "$KEYS" 2>/dev/null >"$tmp" || true
+  for session in "$SESSIONS"/*.json; do
+    [ -e "$session" ] || continue
+    python3 - "$session" >>"$tmp" <<'PY'
+import json, sys
+s = json.load(open(sys.argv[1]))
+print(f'restrict,command="{s["command"]}" {s["key_type"]} {s["key"]} {s["marker"]}')
+PY
+  done
+  sort -o "$tmp" "$tmp"
+  install -o "$BROKER_USER" -g "$BROKER_USER" -m 0600 "$tmp" "$KEYS"
+  rm -f "$tmp"
+}
+
+BROKER_USER="{{ git_broker_user }}"
+
+case "${1:-}" in
+  add)
+    [ "$#" -eq 5 ] || usage
+    instance="$2"; forge="$3"; repo="$4"; pubkey="$5"
+    instance_ok "$instance" || die "instance must match [a-z0-9][a-z0-9-]*"
+    forge_ok "$forge" || die "forge '$forge' is not declared in $FORGES"
+    repo_ok "$repo" || die "repo must be owner/name (letters, digits, '.', '_', '-')"
+    [ -r "$pubkey" ] || die "cannot read $pubkey"
+    read -r key_type key_b64 _rest <"$pubkey" || die "$pubkey is not a public key"
+    [ -n "${key_type:-}" ] && [ -n "${key_b64:-}" ] || die "$pubkey is not a public key"
+    ssh-keygen -l -f "$pubkey" >/dev/null 2>&1 || die "$pubkey does not parse"
+
+    mkdir -p "$SESSIONS"
+    chmod 0755 "$SESSIONS"
+    exec 9>"$LOCK"; flock 9
+
+    [ -e "$SESSIONS/$instance.json" ] && die "instance $instance is already registered"
+    python3 - "$SESSIONS/$instance.json" "$instance" "$forge" "$repo" "$key_type" "$key_b64" "${RELAY}" <<'PY'
+import json, sys, time
+path, instance, forge, repo, ktype, key, relay = sys.argv[1:8]
+json.dump({
+    "instance": instance,
+    "forge": forge,
+    "repo": repo,
+    "key_type": ktype,
+    "key": key,
+    "marker": f"devbox:{instance}",
+    "command": f"{relay} --forge {forge} --repo {repo}",
+    "added": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+}, open(path, "w"), indent=2)
+PY
+    chmod 0644 "$SESSIONS/$instance.json"
+    rebuild
+    echo "devbox-relay-key: $instance -> $forge:$repo"
+    ;;
+
+  rm)
+    [ "$#" -eq 2 ] || usage
+    instance="$2"
+    instance_ok "$instance" || die "instance must match [a-z0-9][a-z0-9-]*"
+    mkdir -p "$SESSIONS"
+    exec 9>"$LOCK"; flock 9
+    if [ -e "$SESSIONS/$instance.json" ]; then
+      rm -f "$SESSIONS/$instance.json"
+      rebuild
+      echo "devbox-relay-key: $instance removed"
+    else
+      echo "devbox-relay-key: $instance was not registered"
+    fi
+    ;;
+
+  list)
+    for session in "$SESSIONS"/*.json; do
+      [ -e "$session" ] || continue
+      python3 - "$session" <<'PY'
+import json, sys
+s = json.load(open(sys.argv[1]))
+print("\t".join([s["instance"], s["forge"], s["repo"], s["added"]]))
+PY
+    done
+    ;;
+
+  *) usage ;;
+esac

@@ -1,0 +1,162 @@
+---
+- name: Provision and configure AI agent VM environment
+  hosts: all
+  become: true
+  pre_tasks:
+    - name: Default the agent account name when the deployment did not set it
+      ansible.builtin.set_fact:
+        dev_name: "{{ dev_name | default('dev') }}"
+
+    - name: Wait for cloud-init to finish its initial setup
+      ansible.builtin.wait_for:
+        path: /var/lib/cloud/instance/boot-finished
+        state: present
+        timeout: 600
+
+    # Checked before the filter is lifted: a run failing here would leave the agent zone open.
+    - name: Pre-flight check that the inference gateway has an alias table
+      ansible.builtin.assert:
+        that:
+          - inference_gateway_models is defined
+          - inference_gateway_models | length > 0
+        fail_msg: "inference_gateway_enabled with no alias table: declare inference_gateway_models, or set the flag to false (README)."
+      when: inference_gateway_enabled | default(true)
+
+    # Never doors: checked before the filter is lifted, so a bad declaration cannot open the zone.
+    - name: Pre-flight check that 22 and 53 are not declared as loopback doors
+      ansible.builtin.assert:
+        that:
+          - (dev_egress_loopback_extra_ports | default([]) | map('string') | intersect(['22', '53'])) | length == 0
+          - (dev_egress_loopback_allowed_udp_ports | default([]) | map('string') | intersect(['22', '53'])) | length == 0
+          - (inference_gateway_upstream_url | default('http://127.0.0.1:11434') | urlsplit('port') | default(11434, true) | string) not in ['22', '53']
+        fail_msg: >-
+          Port 22 (the host's sshd) and port 53 (name resolution) are never doors for the agent zone:
+          remove them from dev_egress_loopback_extra_ports, dev_egress_loopback_allowed_udp_ports,
+          or the gateway upstream URL.
+      when: dev_egress_filter_enabled | default(true)
+
+    - name: Check whether each forge's account key exists on the control node
+      ansible.builtin.stat:
+        path: "{{ item.key_src }}"
+      loop: "{{ git_broker_forges | default([]) }}"
+      loop_control:
+        label: "{{ item.name }}"
+      register: git_broker_forge_keys
+      delegate_to: localhost
+      become: false
+      when: git_broker_enabled | default(false)
+
+    - name: Publish a fresh account key for a forge, on the run that creates it
+      when:
+        - git_broker_enabled | default(false)
+        - git_broker_forge_keys.results | default([]) | selectattr('stat.exists', 'equalto', false) | list | length > 0
+      delegate_to: localhost
+      become: false
+      block:
+        - name: Create the key directory
+          ansible.builtin.file:
+            path: "{{ (git_broker_forges | map(attribute='key_src') | first) | dirname }}"
+            state: directory
+            mode: "0700"
+
+        - name: Generate the missing account keys
+          ansible.builtin.command:
+            cmd: >-
+              ssh-keygen -q -t ed25519 -N '' -C devbox-{{ item.item.name }}
+              -f {{ item.item.key_src }}
+            creates: "{{ item.item.key_src }}"
+          loop: "{{ git_broker_forge_keys.results | selectattr('stat.exists', 'equalto', false) | list }}"
+          loop_control:
+            label: "{{ item.item.name }}"
+
+        - name: Give the keys to register, and stop before a run that could only fail
+          ansible.builtin.debug:
+            msg: >-
+              {{ git_broker_forge_keys.results
+                 | selectattr('stat.exists', 'equalto', false)
+                 | map(attribute='item.name') | list | join(', ') }}:
+              a fresh account key was created. Register {{ item.item.key_src }}.pub on that forge,
+              on the machine account the relay pushes with, with write access to the projects you
+              mean it to reach — then run the play again. The key itself is
+              {{ item.item.key_src }} and it stays out of the repository.
+          loop: "{{ git_broker_forge_keys.results | selectattr('stat.exists', 'equalto', false) | list }}"
+          loop_control:
+            label: "{{ item.item.name }}"
+
+        - name: End the play here — the forge does not know those keys yet
+          ansible.builtin.meta: end_play
+
+    - name: Pre-flight check that this VM reaches every declared forge over SSH
+      ansible.builtin.wait_for:
+        host: "{{ item.host }}"
+        port: "{{ item.port | default(22) }}"
+        timeout: 10
+        msg: >-
+          {{ item.host }}:{{ item.port | default(22) }} unreachable from this VM — it carries the git
+          transport: open it.
+      loop: "{{ git_broker_forges | default([]) }}"
+      loop_control:
+        label: "{{ item.name }}"
+      when: git_broker_enabled | default(false)
+
+  roles:
+    - system_timezone
+    - essential_packages
+    - developer_config
+    - security_hardening
+    - dev_user
+    # The sandbox account comes from the split: the Orca account owns the orchestrator and runs
+    # model output, this one owns microsandbox and holds the forge tokens. Neither can read the
+    # other's home, and KVM belongs to the second only. It exists before the components that hand
+    # it anything (the relay's forge table, the tokens, microsandbox).
+    - role: sandbox_user
+      when: devbox_msb_enabled | default(false)
+    # The image every workspace boots: built here by buildah when its recipe changed, loaded into
+    # microsandbox, and recorded by digest.
+    - role: workspace_image
+      when: devbox_msb_enabled | default(false)
+    - firewall
+    # The egress filter goes on BEFORE anything that runs as the agent, and it is never lifted: it
+    # allows the public internet (Phase 14), so provisioning no longer needs a window. Doors come
+    # from the flags, not from what happens to be running, so the ruleset is complete from the start.
+    - dev_egress
+    - uv
+    - role: ollama
+      when: ollama_enabled | default(true)
+    - inference_gateway
+    - git_broker
+    # The ADE runtime, in the agent zone: it executes model-produced code and holds no secret.
+    # Its unit declares After=dev-egress.service, so it starts behind the filter, not beside it.
+    - role: orca_server
+      when: orca_server_enabled | default(false)
+    # The TLS face of that runtime: `orca serve` cannot terminate TLS, so wss:// needs a proxy.
+    - role: orca_tls
+      when: orca_server_enabled | default(false)
+    # The worktree sandboxes: one microVM per project, booted by libkrun, reached by Orca over SSH.
+    - role: devbox
+      when: devbox_msb_enabled | default(false)
+    # Local visibility: execve audit trail for the agent uid, and the invariant monitor.
+    - dev_audit
+  post_tasks:
+    - name: Check if a reboot is required
+      ansible.builtin.stat:
+        path: /var/run/reboot-required
+      register: reboot_required_file
+
+    # A VM that does not survive its own reboots can turn this off: the play ends on the running kernel.
+    - name: Reboot machine to apply pending kernel updates
+      ansible.builtin.reboot:
+        msg: "Rebooting machine to apply pending kernel updates"
+      when:
+        - reboot_required_file.stat.exists
+        - system_reboot_on_kernel_update | default(true)
+
+    - name: VM Ready for AI Agent
+      ansible.builtin.debug:
+        msg:
+          - "{{ inventory_hostname }} is ready!"
+          - "Connect to the VM with 'ssh {{ dev_name }}@{{ ansible_host }}'"
+          - >-
+            {{ 'Ollama is installed and ready. You can initialize your AI agent.'
+               if (ollama_enabled | default(true))
+               else 'Ollama installation was skipped. Your VM environment is ready for your AI agent.' }}

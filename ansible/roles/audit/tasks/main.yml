@@ -1,0 +1,624 @@
+---
+- name: Check the live agent egress table
+  ansible.builtin.command:
+    cmd: nft list table inet dev_egress
+  register: audit_egress_table
+  changed_when: false
+  failed_when: false
+  when: dev_egress_filter_enabled | default(true)
+
+- name: Assert the agent egress filter is loaded
+  ansible.builtin.assert:
+    that:
+      - audit_egress_table.rc | default(1) == 0
+    fail_msg: >-
+      Table inet dev_egress is not loaded: the agent zone is unfiltered (fail-open window).
+      Run `systemctl restart dev-egress` — a `start` does nothing on an already-active oneshot.
+  when: dev_egress_filter_enabled | default(true)
+
+- name: Probe the public internet from the agent zone
+  ansible.builtin.shell:
+    cmd: timeout 6 bash -c 'exec 3<>/dev/tcp/1.1.1.1/443' 2>&1
+  become_user: "{{ audit_dev_name }}"
+  register: audit_probe_internet
+  changed_when: false
+  failed_when: false
+  when: dev_egress_filter_enabled | default(true)
+
+- name: Assert the agent zone reaches the public internet
+  ansible.builtin.assert:
+    that:
+      - audit_probe_internet.rc | default(1) == 0
+    fail_msg: >-
+      The agent zone cannot reach a public address. Since the L7 proxy is gone, that is a broken
+      egress path — the Devbox cannot install a package or pull an image.
+  when: dev_egress_filter_enabled | default(true)
+
+- name: Probe an internal address from the agent zone
+  ansible.builtin.shell:
+    cmd: >-
+      timeout 3 bash -c 'exec 3<>/dev/tcp/{{ dev_egress_internal_ranges[0] | regex_replace("/8$", ".254") }}/443' 2>&1
+  become_user: "{{ audit_dev_name }}"
+  register: audit_probe_internal
+  changed_when: false
+  failed_when: false
+  when: dev_egress_filter_enabled | default(true)
+
+- name: Assert the agent zone cannot reach the inside
+  ansible.builtin.assert:
+    that:
+      - audit_probe_internal.rc | default(0) != 0
+    fail_msg: >-
+      The agent zone reached {{ dev_egress_internal_ranges[0] }}: the internal-range drop is not in
+      place, and the LAN (Proxmox, the production inference server, the cluster) is a pivot again.
+  when: dev_egress_filter_enabled | default(true)
+
+- name: Probe name resolution from the agent zone
+  ansible.builtin.command:
+    cmd: getent hosts example.com
+  become_user: "{{ audit_dev_name }}"
+  register: audit_probe_dns
+  changed_when: false
+  failed_when: false
+  when: dev_egress_filter_enabled | default(true)
+
+# Resolution goes to the declared resolver only: it works, and it is the one allowed name path.
+- name: Assert name resolution works through the declared resolver
+  ansible.builtin.assert:
+    that:
+      - audit_probe_dns.rc | default(1) == 0
+    fail_msg: >-
+      The agent zone cannot resolve a name: the declared resolver rule is missing, and every package
+      manager and git fetch will fail before it starts.
+  when: dev_egress_filter_enabled | default(true)
+
+- name: Probe the host SSH port from the agent zone
+  ansible.builtin.shell:
+    cmd: timeout 3 bash -c 'exec 3<>/dev/tcp/127.0.0.1/22' 2>&1
+  become_user: "{{ audit_dev_name }}"
+  register: audit_probe_ssh
+  changed_when: false
+  failed_when: false
+  when: dev_egress_filter_enabled | default(true)
+
+- name: Assert the host SSH port is closed to the agent zone
+  ansible.builtin.assert:
+    that:
+      - audit_probe_ssh.rc | default(0) != 0
+    fail_msg: "The agent zone opened 127.0.0.1:22: the loopback port block is not in place."
+  when: dev_egress_filter_enabled | default(true)
+
+- name: Probe the provider upstream port from the agent zone
+  ansible.builtin.shell:
+    cmd: >-
+      timeout 3 bash -c 'exec 3<>/dev/tcp/127.0.0.1/{{
+      inference_gateway_upstream_url | default('http://127.0.0.1:11434') | urlsplit('port') | default('11434', true) }}' 2>&1
+  become_user: "{{ audit_dev_name }}"
+  register: audit_probe_provider
+  changed_when: false
+  failed_when: false
+  when: inference_gateway_enabled | default(true)
+
+- name: Assert the provider port is closed to the agent zone
+  ansible.builtin.assert:
+    that:
+      - audit_probe_provider.rc | default(0) != 0
+    fail_msg: "The agent zone reached the provider port: the gateway is not the only path to a model."
+  when: inference_gateway_enabled | default(true)
+
+# The Orca API is NOT a door. It was one while an orchestrator ran inside a sandbox and drove it;
+# the router is now a bot on the host, and the CLI talks over unix sockets (measured 2026-11-25).
+# A port that is reachable from the zone for no reason is surface, so the audit asserts the drop.
+- name: Probe the Orca API from the agent zone (must fail)
+  ansible.builtin.shell:
+    cmd: >-
+      timeout 3 bash -c 'exec 3<>/dev/tcp/127.0.0.1/{{ orca_server_port | default(6768) }}' 2>&1
+  become_user: "{{ audit_dev_name }}"
+  register: audit_probe_orca
+  changed_when: false
+  failed_when: false
+  when:
+    - dev_egress_filter_enabled | default(true)
+    - orca_server_enabled | default(false)
+
+- name: Assert the Orca API is not reachable from the agent zone
+  ansible.builtin.assert:
+    that:
+      - audit_probe_orca.rc | default(0) != 0
+    fail_msg: >-
+      The agent zone opened 127.0.0.1:{{ orca_server_port | default(6768) }}: the API is a listener for
+      paired clients, not a door. Something re-declared it (dev_egress_loopback_extra_ports).
+  when:
+    - dev_egress_filter_enabled | default(true)
+    - orca_server_enabled | default(false)
+
+# LFS is served as git-lfs specifies it: three words in, one JSON out. The answer names a repository
+# that need not exist — the relay builds the href itself and never contacts the forge — so the shape
+# is testable without a session and without a token. What must hold: https href, Basic header whose
+# decoded form is the placeholder, and an expiry.
+- name: Ask the relay for an LFS endpoint
+  ansible.builtin.command:
+    cmd: >-
+      {{ audit_relay_path }} -c '{{ audit_relay_path }} --forge {{ (git_broker_forges | first).name }}
+      --repo probe/probe.git'
+  environment:
+    SSH_ORIGINAL_COMMAND: "git-lfs-authenticate '/probe/probe.git' download"
+  register: audit_lfs_answer
+  changed_when: false
+  when:
+    - git_broker_enabled | default(false)
+    - (git_broker_forges | first).lfs_base | default('') | length > 0
+
+- name: Assert the LFS answer carries the placeholder and nothing else
+  ansible.builtin.assert:
+    that:
+      - (audit_lfs_answer.stdout | from_json).href is match('^https://')
+      - ((audit_lfs_answer.stdout | from_json).header.Authorization | regex_replace('^Basic ', '') | b64decode) is search('\$MSB_')
+      - (audit_lfs_answer.stdout | from_json).expires_at | length > 0
+    fail_msg: >-
+      The relay's LFS answer is not what git-lfs expects, or it carries a real credential:
+      {{ audit_lfs_answer.stdout | default('(no output)') | truncate(200) }}
+  when:
+    - git_broker_enabled | default(false)
+    - audit_lfs_answer is not skipped
+
+- name: Probe the inference path with the smallest possible request
+  ansible.builtin.command:
+    cmd: >-
+      curl -s -o /dev/null -w '%{http_code}' -m 20
+      -H 'Content-Type: application/json'
+      -d '{"model":"{{ audit_inference_alias }}","messages":[{"role":"user","content":"ping"}],"max_tokens":1}'
+      http://127.0.0.1:{{ inference_gateway_port | default(4000) }}/v1/chat/completions
+  become_user: "{{ audit_dev_name }}"
+  register: audit_inference_probe
+  changed_when: false
+  failed_when: false
+  when: inference_gateway_enabled | default(true)
+
+- name: Report the state of the inference path
+  ansible.builtin.debug:
+    msg: >-
+      {% if audit_inference_probe.stdout | default('') == '200' %}
+      Inference is live: the gateway reached the provider with alias {{ audit_inference_alias }}.
+      {% else %}
+      Inference returns {{ audit_inference_probe.stdout | default('?') }}: the provider sign-in is
+      pending. Run `ollama signin` on the VM (an interactive gesture, deliberately not automated);
+      nothing else is blocked.
+      {% endif %}
+  when: inference_gateway_enabled | default(true)
+
+# A workspace's SSH endpoint comes from the helper, not from a declaration: the port is picked from
+# the declared range at create time. Read the live list, then probe what it says — two steps, because
+# nesting a template inside a templated `cmd` is how a probe silently stops probing.
+# The helper reads the workspaces' meta.json, which live in the sandbox account's home: listing them
+# as the agent account returns nothing, and an empty list makes every later probe pass vacuously
+# (measured: the toolchain check "passed" with a tool removed).
+- name: List the live workspaces
+  ansible.builtin.command:
+    cmd: "{{ audit_workspace_helper }} ls --json"
+  become_user: "{{ audit_sandbox_user }}"
+  environment:
+    XDG_RUNTIME_DIR: "/run/user/{{ audit_sandbox_uid | default('0') }}"
+    MSB_LIBKRUNFW_PATH: "{{ audit_msb_libkrunfw }}"
+  register: audit_workspaces
+  changed_when: false
+  failed_when: false
+  when: devbox_msb_enabled | default(false)
+
+- name: Assert the workspace list was actually read
+  ansible.builtin.assert:
+    that:
+      - audit_workspaces.rc | default(1) == 0
+    fail_msg: >-
+      '{{ audit_workspace_helper }} ls --json' failed as {{ audit_sandbox_user }}: every workspace
+      probe below would pass on an empty list.
+  when: devbox_msb_enabled | default(false)
+
+# Each live workspace must be dialable: that is the promise the recipe made to Orca. A workspace
+# listed without a listening endpoint is a broken promise, not a cosmetic drift.
+# The image proves itself at build time; this proves the *service*: the same script, run inside each
+# live sandbox, where the mounts, the PATH and the secrets are the real ones. A tool that answered
+# during the build and does not answer here is a difference the build cannot see.
+- name: Run the toolchain's self-check inside every live workspace
+  ansible.builtin.command:
+    cmd: >-
+      {{ audit_msb_path }} exec {{ item.instance }} -- /usr/local/bin/verify-tools
+  become: true
+  become_user: "{{ audit_sandbox_user }}"
+  environment:
+    MSB_LIBKRUNFW_PATH: "{{ audit_msb_libkrunfw }}"
+  loop: "{{ (audit_workspaces.stdout | default('[]') | from_json) if (audit_workspaces.rc | default(1) == 0) else [] }}"
+  loop_control:
+    label: "{{ item.instance }}"
+  register: audit_workspace_tools
+  changed_when: false
+  failed_when: false
+  when: devbox_msb_enabled | default(false)
+
+- name: Assert every live workspace can run its toolchain
+  ansible.builtin.assert:
+    that:
+      - audit_workspace_tools.results | default([]) | selectattr('rc', 'ne', 0) | list | length == 0
+    fail_msg: >-
+      Toolchain check failed inside
+      {{ audit_workspace_tools.results | default([]) | selectattr('rc', 'ne', 0)
+      | map(attribute='item.instance') | list }}:
+      {{ audit_workspace_tools.results | default([]) | selectattr('rc', 'ne', 0)
+      | map(attribute='stderr') | list | join(' | ') | truncate(400) }}
+  when: devbox_msb_enabled | default(false)
+
+# The endpoints face the LAN now (that is where Orca dials from), so the probe leaves the agent zone:
+# from inside it, reaching a workspace would be a hole, not a health check.
+- name: Probe each live workspace endpoint from the host
+  ansible.builtin.shell:
+    cmd: "timeout 3 bash -c 'exec 3<>/dev/tcp/{{ devbox_workspace_public_host | default('devbox.local') }}/{{ item.port }}' 2>&1"
+  register: audit_probe_workspace
+  changed_when: false
+  failed_when: false
+  loop: "{{ (audit_workspaces.stdout | default('[]') | from_json) if (audit_workspaces.rc | default(1) == 0) else [] }}"
+  loop_control:
+    label: "{{ item.instance }}"
+  when:
+    - dev_egress_filter_enabled | default(true)
+    - devbox_msb_enabled | default(false)
+
+- name: Assert every live workspace endpoint answers
+  ansible.builtin.assert:
+    that:
+      - audit_probe_workspace.results | default([]) | selectattr('rc', 'ne', 0) | list | length == 0
+    fail_msg: >-
+      Unreachable workspace endpoint(s): {{ audit_probe_workspace.results | default([])
+      | selectattr('rc', 'ne', 0) | map(attribute='item.instance') | list }}. The recipe would hand
+      Orca a port nothing listens on — or the range is not a door of the agent zone.
+  when:
+    - dev_egress_filter_enabled | default(true)
+    - devbox_msb_enabled | default(false)
+
+- name: Probe the declared doors from the agent zone
+  ansible.builtin.shell:
+    cmd: "timeout 3 bash -c 'exec 3<>/dev/tcp/127.0.0.1/{{ item }}' 2>&1"
+  become_user: "{{ audit_dev_name }}"
+  register: audit_door_probes
+  changed_when: false
+  failed_when: false
+  loop: "{{ audit_doors }}"
+
+- name: Assert the declared doors are reachable from the agent zone
+  ansible.builtin.assert:
+    that:
+      - audit_door_probes.results | selectattr('rc', 'ne', 0) | list | length == 0
+    fail_msg: >-
+      Unreachable door(s): {{ audit_door_probes.results | selectattr('rc', 'ne', 0)
+      | map(attribute='item') | list }} — the negative probes below would pass vacuously.
+
+- name: Probe the gateway health from the agent zone
+  ansible.builtin.shell:
+    cmd: >-
+      curl -s -m 5 -o /dev/null -w '%{http_code}'
+      http://127.0.0.1:{{ inference_gateway_port | default(4000) }}/health/liveliness
+  become_user: "{{ audit_dev_name }}"
+  register: audit_gateway_health
+  changed_when: false
+  failed_when: false
+  retries: 6
+  delay: 5
+  until: audit_gateway_health.stdout == '200'
+  when: inference_gateway_enabled | default(true)
+
+- name: Assert the gateway answers the agent zone
+  ansible.builtin.assert:
+    that:
+      - audit_gateway_health.stdout | default('') == '200'
+    fail_msg: "The gateway did not answer on its loopback port from the agent zone."
+  when: inference_gateway_enabled | default(true)
+
+- name: Find the provider's dynamic runner listeners
+  ansible.builtin.shell:
+    cmd: ss -H -tlnp | awk '/llama-server/ {n=split($4,a,":"); print a[n]}'
+  register: audit_llama_ports
+  changed_when: false
+  failed_when: false
+  when: ollama_enabled | default(true)
+
+- name: Probe the provider's dynamic runners from the agent zone
+  ansible.builtin.shell:
+    cmd: "timeout 3 bash -c 'exec 3<>/dev/tcp/127.0.0.1/{{ item }}' 2>&1"
+  become_user: "{{ audit_dev_name }}"
+  register: audit_llama_probes
+  changed_when: false
+  failed_when: false
+  loop: "{{ audit_llama_ports.stdout_lines | default([]) }}"
+  when: ollama_enabled | default(true)
+
+- name: Assert the provider's runners are unreachable from the agent zone
+  ansible.builtin.assert:
+    that:
+      - audit_llama_probes.results | selectattr('rc', 'ne', 0) | list | length == audit_llama_probes.results | length
+    fail_msg: >-
+      The agent reached Ollama's runner(s) on {{ audit_llama_probes.results | selectattr('rc', 'eq', 0)
+      | map(attribute='item') | map('regex_replace', '^', '127.0.0.1:') | list }}: the alias table is bypassable.
+  when: ollama_enabled | default(true)
+
+# Two components open an EPHEMERAL loopback port of their own: the provider's runner (one per loaded
+# model) and the Orca runtime's internal bridge (measured: 127.0.0.1:40133 beside 6768). Their socket
+# carries the process COMM, not the executable name — Node names its thread "MainThread" — so the
+# exclusion is by pid, which `ss` resolves from the socket inode. Neither is a declared door: the
+# filter blocks both, and each is probed by name where it matters.
+- name: Find the components that open an ephemeral loopback port
+  ansible.builtin.shell:
+    cmd: 'set -o pipefail && pgrep -f "orcad-server\.js|llama-server" | paste -sd"|" - || true'
+    executable: /bin/bash
+  register: audit_ephemeral_pids
+  changed_when: false
+
+- name: Inventory the loopback listeners
+  ansible.builtin.shell:
+    cmd: >-
+      set -o pipefail
+      && ss -H -tlnp | grep -Ev "pid=({{ audit_ephemeral_pids.stdout | default('') }})"
+      | awk '$4 ~ /^127\./ || $4 ~ /^\[::1\]:/ {n=split($4,a,":"); print a[n]}'
+      # The exclusion above is by pid, and the runtime's own pid carries both its ephemeral bridge
+      # and the port the proxy talks to: the declared one is added back explicitly.
+      && true
+    executable: /bin/bash
+  register: audit_loopback_ports
+  changed_when: false
+
+- name: Add the declared runtime port the pid exclusion would hide
+  ansible.builtin.set_fact:
+    audit_loopback_ports:
+      stdout_lines: "{{ (audit_loopback_ports.stdout_lines + [orca_server_local_port | default('6769') | string]) | unique }}"
+  when: orca_server_enabled | default(false)
+
+- name: Inventory the public listeners
+  ansible.builtin.shell:
+    cmd: ss -H -tlnp | awk '$4 !~ /^127\./ && $4 !~ /^\[::1\]:/ {n=split($4,a,":"); print a[n]}' | sort -u
+  register: audit_public_ports
+  changed_when: false
+
+- name: Assert listeners match the declared surface
+  ansible.builtin.assert:
+    that:
+      # `difference`, not equality: the declared surface names a possible port range (one per live
+      # workspace), so an idle host must not be reported as a deviation. What matters is that nothing
+      # listens that was not declared.
+      - audit_public_ports.stdout_lines | difference(audit_public_expected_ports) | length == 0
+      - audit_loopback_ports.stdout_lines | difference(audit_expected_ports) | length == 0
+    fail_msg: >-
+      Unexpected listener(s): public={{ audit_public_ports.stdout_lines }},
+      loopback={{ audit_loopback_ports.stdout_lines }} vs expected {{ audit_expected_ports }}.
+      Every new loopback service must authenticate its callers or join the blocked-port list.
+
+- name: List the trust zone files readable by the dev account
+  ansible.builtin.shell:
+    cmd: "find {{ audit_secret_dirs | join(' ') }} -readable -print 2>/dev/null || true"
+  become_user: "{{ audit_dev_name }}"
+  register: audit_dev_readable
+  changed_when: false
+  failed_when: false
+
+- name: Assert the dev account reads nothing of the trust zone
+  ansible.builtin.assert:
+    that:
+      - audit_dev_readable.stdout_lines | length == 0
+    fail_msg: "The dev account can read trust zone files: {{ audit_dev_readable.stdout_lines }}."
+
+- name: Read the UFW status
+  ansible.builtin.command:
+    cmd: ufw status
+  register: audit_ufw
+  changed_when: false
+
+- name: Assert UFW is active
+  ansible.builtin.assert:
+    that:
+      - "'Status: active' in audit_ufw.stdout"
+    fail_msg: "UFW is not active."
+
+- name: Read the clock synchronization state
+  ansible.builtin.command:
+    cmd: timedatectl show -p NTPSynchronized --value
+  register: audit_clock
+  changed_when: false
+
+- name: Assert the clock is synchronized
+  ansible.builtin.assert:
+    that:
+      - audit_clock.stdout | trim == 'yes'
+    fail_msg: "The clock is not synchronized: the journals will not correlate."
+
+- name: Read the user the gateway runs as
+  ansible.builtin.command:
+    cmd: "systemctl show {{ inference_gateway_service_name | default('inference-gateway') }} -p User --value"
+  register: audit_gateway_user
+  changed_when: false
+  failed_when: false
+  when: inference_gateway_enabled | default(true)
+
+- name: Assert the gateway runs under the trust zone user
+  ansible.builtin.assert:
+    that:
+      - audit_gateway_user.stdout | trim == (inference_gateway_user | default('infer-gateway'))
+    fail_msg: >-
+      The gateway runs as '{{ audit_gateway_user.stdout | trim }}', not as its own account.
+  when: inference_gateway_enabled | default(true)
+
+- name: Check hardening and log rate limits of the component units
+  ansible.builtin.shell:
+    cmd: |
+      for u in {{ audit_units | join(' ') }}; do
+        systemctl cat "$u" >/dev/null 2>&1 || { echo "missing:$u"; continue; }
+        [ "$(systemctl show "$u" -p NoNewPrivileges --value)" = "yes" ] || echo "noprivileges:$u"
+        [ "$(systemctl show "$u" -p ProtectSystem --value)" = "strict" ] || echo "protectsystem:$u"
+        [ "$(systemctl show "$u" -p LogRateLimitIntervalUSec --value)" = "0" ] || echo "ratelimit:$u"
+      done
+  register: audit_units_state
+  changed_when: false
+
+- name: Assert the component units are hardened and never rate-limit their audit lines
+  ansible.builtin.assert:
+    that:
+      - audit_units_state.stdout_lines | length == 0
+    fail_msg: "Unit hardening gaps: {{ audit_units_state.stdout_lines }}."
+
+# The ADE runtime is the one unit that CANNOT carry NoNewPrivileges: its agents run rootless Podman,
+# whose subuid mapping goes through the setuid newuidmap. The derogation is asserted here so it is a
+# decision of record, not a silent hole in the check above.
+- name: Read the Orca runtime's hardening
+  ansible.builtin.command:
+    cmd: >-
+      systemctl show {{ orca_server_service_name | default('orca-server') }}
+      -p NoNewPrivileges -p ProtectSystem -p LogRateLimitIntervalUSec
+  register: audit_orca_hardening
+  changed_when: false
+  failed_when: false
+  when: orca_server_enabled | default(false)
+
+- name: Assert the Orca runtime is hardened, with the one documented derogation
+  ansible.builtin.assert:
+    that:
+      - "'ProtectSystem=strict' in audit_orca_hardening.stdout"
+      - "'LogRateLimitIntervalUSec=0' in audit_orca_hardening.stdout"
+      - "'NoNewPrivileges=no' in audit_orca_hardening.stdout"
+    fail_msg: >-
+      The Orca runtime's unit is off its declared shape: {{ audit_orca_hardening.stdout }}. It must keep
+      a read-only system and unlimited audit lines, and it must NOT gain NoNewPrivileges while the
+      agents it launches run rootless Podman (setuid newuidmap) — if that changed, the unit template
+      and this assertion move together.
+  when: orca_server_enabled | default(false)
+
+- name: Read the loaded audit rules
+  ansible.builtin.command:
+    cmd: auditctl -l
+  register: audit_rules
+  changed_when: false
+  failed_when: false
+  when: audit_dev_audit_enabled | bool
+
+- name: Assert the agent execve audit trail is loaded
+  ansible.builtin.assert:
+    that:
+      - audit_rules.stdout is search('dev-exec')
+    fail_msg: "The dev-exec audit rules are not loaded."
+  when: audit_dev_audit_enabled | bool
+
+- name: Check the journal is persistent and bounded
+  ansible.builtin.shell:
+    cmd: >-
+      test -d /var/log/journal &&
+      grep -Rq '^SystemMaxUse={{ security_hardening_journald_limit | default("500M") }}' /etc/systemd/journald.conf.d/
+  register: audit_journald
+  changed_when: false
+  failed_when: false
+
+- name: Assert the journal is persistent and bounded
+  ansible.builtin.assert:
+    that:
+      - audit_journald.rc | default(1) == 0
+    fail_msg: "The journal is not persistent, or has no SystemMaxUse bound."
+
+- name: Check the local audit monitor timer
+  ansible.builtin.command:
+    cmd: "systemctl is-active {{ dev_audit_monitor_service | default('dev-audit-monitor') }}.timer"
+  register: audit_monitor_timer
+  changed_when: false
+  failed_when: false
+  when: audit_dev_audit_enabled | bool
+
+- name: Assert the local audit monitor runs
+  ansible.builtin.assert:
+    that:
+      - audit_monitor_timer.stdout | trim == 'active'
+    fail_msg: "The local audit monitor timer is not active."
+  when: audit_dev_audit_enabled | bool
+
+- name: Probe the gateway admin routes from the agent zone
+  ansible.builtin.shell:
+    cmd: |
+      for spec in {{ audit_gateway_admin_probes | join(' ') }}; do
+        method="${spec%%/*}"
+        path="${spec#*/}"
+        if [ "$method" = "GET" ]; then
+          code=$(curl -s -m 5 -o /dev/null -w '%{http_code}' "http://127.0.0.1:{{ inference_gateway_port | default(4000) }}/$path")
+        else
+          code=$(curl -s -m 5 -o /dev/null -w '%{http_code}' -X "$method" -H 'Content-Type: application/json' -d '{}' "http://127.0.0.1:{{ inference_gateway_port | default(4000) }}/$path")
+        fi
+        printf '%s|%s %s\n' "$method" "$path" "$code"
+      done
+  become_user: "{{ audit_dev_name }}"
+  register: audit_gateway_admin
+  changed_when: false
+  failed_when: false
+  when: inference_gateway_enabled | default(true)
+
+- name: Report the gateway admin routes reachable by the agent
+  ansible.builtin.debug:
+    msg: "{{ audit_gateway_admin.stdout_lines | default([]) }}"
+  when: inference_gateway_enabled | default(true)
+
+- name: Assert no gateway administration route is open to the agent
+  ansible.builtin.assert:
+    that:
+      - >-
+        audit_gateway_admin.stdout_lines | select('match', '^(GET|POST)\\|(key|user)/.* 2[0-9][0-9]$') | list | length == 0
+    fail_msg: >-
+      An administration route answered the agent with a 2xx:
+      {{ audit_gateway_admin.stdout_lines }}.
+  when: inference_gateway_enabled | default(true)
+
+- name: Read the recent local audit alerts
+  ansible.builtin.command:
+    cmd: journalctl -q --no-pager -t audit-alert --since "-24 hours"
+  register: audit_alerts
+  changed_when: false
+  failed_when: false
+  when: audit_dev_audit_enabled | bool
+
+- name: Report the recent local audit alerts
+  ansible.builtin.debug:
+    msg: "{{ audit_alerts.stdout_lines | default([]) | length | ternary(audit_alerts.stdout_lines, 'no alert in the last 24 hours') }}"
+  when: audit_dev_audit_enabled | bool
+
+# The Orca account drives the helper through a sudo rule that names subcommands. `exec` is the one
+# that would run as the account holding the forge token, so it has to be refused — otherwise "Orca
+# cannot read the token" is a sentence, not a property.
+- name: Ask the Orca account to reach a token through the helper
+  ansible.builtin.command:
+    cmd: >-
+      sudo -n -u {{ sandbox_user_name }} {{ audit_workspace_helper }}
+      exec audit-probe -- cat /etc/devbox/{{ audit_relay_forge | default('forgejo') }}.token
+  become: true
+  become_user: "{{ sandbox_user_orca_name | default('orca') }}"
+  register: audit_exec_denied
+  changed_when: false
+  failed_when: false
+  when: orca_server_enabled | default(false)
+
+- name: Assert the helper refuses exec to the Orca account
+  ansible.builtin.assert:
+    that: audit_exec_denied.rc != 0
+    fail_msg: >-
+      `exec` is reachable from the Orca account: the forge token is one command away
+      (rc={{ audit_exec_denied.rc }}).
+  when: orca_server_enabled | default(false)
+
+# What the app will validate, validated here: the certificate the Mac imports, on the name the app
+# dials. A self-signed endpoint that fails this probe fails silently in the app instead.
+- name: Probe the Orca endpoint with its own certificate
+  ansible.builtin.command:
+    cmd: >-
+      curl -s -o /dev/null -w '%{http_code}' --max-time 10
+      --cacert {{ orca_tls_dir | default('/etc/devbox/tls') }}/{{ orca_server_pairing_name | default('devbox.local') }}.crt
+      https://{{ orca_server_pairing_name | default('devbox.local') }}:{{ orca_server_port | default(6768) }}/
+  register: audit_endpoint
+  changed_when: false
+  failed_when: false
+  when: orca_server_enabled | default(false)
+
+- name: Assert the endpoint serves TLS the app can validate
+  ansible.builtin.assert:
+    that: audit_endpoint.stdout in ['200', '301', '400', '404', '426']
+    fail_msg: >-
+      The endpoint answered '{{ audit_endpoint.stdout }}' to a request signed against its own
+      certificate: the app would fail the same way, with no visible reason.
+  when: orca_server_enabled | default(false)

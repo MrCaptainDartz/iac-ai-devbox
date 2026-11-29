@@ -1,0 +1,13 @@
+{
+  "defaultProvider": "devbox",
+  "defaultModel": "deep-cloud",
+  "defaultThinkingLevel": "max",
+  "enabledModels": ["devbox/*"],
+  "enableInstallTelemetry": false,
+  "quietStartup": "header",
+  "packages": [
+    "npm:@juicesharp/rpiv-todo",
+    "npm:@ollama/pi-web-search",
+    "npm:@aliou/pi-processes"
+  ]
+}

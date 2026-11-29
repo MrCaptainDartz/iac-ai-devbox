@@ -1,0 +1,64 @@
+---
+audit_dev_name: "{{ dev_name | default('dev') }}"
+audit_dev_audit_enabled: "{{ dev_audit_enabled | default(security_hardening_auditd_enabled | default(true)) }}"
+# The provider's listener: 11434 is Ollama's own port, and a loopback upstream may use another.
+audit_upstream_host: "{{ inference_gateway_upstream_url | default('http://127.0.0.1:11434') | urlsplit('hostname') }}"
+audit_upstream_port: "{{ inference_gateway_upstream_url | default('http://127.0.0.1:11434') | urlsplit('port') | default(11434, true) }}"
+# The relay the LFS probe drives. The role's own defaults are NOT loaded as vars_files — they would
+# override group_vars (measured: git_broker_enabled flipped to false and the audit stopped expecting
+# the broker's port). A literal default keeps the probe on the real binary.
+# The runtime the probes drive, and the account that owns it: microsandbox lives in the sandbox
+# account's home, so `msb` must run as that account even when the audit runs as root.
+audit_sandbox_user: "{{ sandbox_user_name | default('devbox') }}"
+audit_sandbox_uid: "{{ sandbox_user_uid | default(omit) }}"
+audit_msb_path: "{{ devbox_msb_binary | default('/opt/microsandbox/bin/msb') }}"
+audit_msb_libkrunfw: "{{ devbox_msb_libkrunfw | default('/opt/microsandbox/lib/libkrunfw-linux-x86_64.so') }}"
+audit_workspace_helper: "{{ devbox_workspace_helper | default('/usr/local/bin/devbox-workspace') }}"
+audit_relay_path: "{{ git_broker_relay | default('/opt/git-broker/bin/relay') }}"
+# The alias used to prove the inference path end to end (one token, no content).
+audit_inference_alias: "{{ (inference_gateway_models | default(['author'], true) | first).alias | default('author') }}"
+# Public listeners: the host's sshd always, the ADE endpoint when it is deployed, and the range the
+# workspace endpoints are allocated in — they face the LAN, because that is where Orca dials from. That port is nginx
+# terminating TLS — `orca serve` itself binds loopback (`--bind`, measured) and appears in the
+# loopback list below. This is where the audit learns the new surface instead of failing on it.
+audit_public_expected_ports: >-
+  {{ (['22']
+      + ([orca_server_port | default(6768) | string] if orca_server_enabled | default(false) else [])
+      + (devbox_workspace_ssh_ports | default([]) if devbox_msb_enabled | default(false) else [])
+     ) | map('string') | unique | list }}
+# Mirrors the doors of dev_egress_loopback_allowed_ports, and the same flags drive all three.
+audit_expected_ports: >-
+  {{ (['53']
+      + (['11434'] if ollama_enabled | default(true) else [])
+      + ([audit_upstream_port] if audit_upstream_host in ['127.0.0.1', 'localhost', '::1'] else [])
+      + ([inference_gateway_port | default(4000)] if inference_gateway_enabled | default(true) else [])
+      + ([git_broker_ssh_port | default(2222)] if git_broker_enabled | default(false) else [])
+      + (dev_egress_loopback_extra_ports | default([]))
+      + ([orca_server_local_port | default(6769)] if orca_server_enabled | default(false) else [])
+      ) | map('string') | unique | list }}
+audit_units: >-
+  {{ ([inference_gateway_service_name | default('inference-gateway')] if inference_gateway_enabled | default(true) else [])
+     + ([git_broker_service_name | default('git-broker-ssh')] if git_broker_enabled | default(false) else []) }}
+# Everything the dev account must not be able to read: the trust zone's home, the components' configs,
+# and the kernel audit trail.
+audit_secret_dirs: >-
+  {{ [inference_gateway_config_dir | default('/etc/inference-gateway'),
+      git_broker_config_dir | default('/etc/git-broker'),
+      inference_gateway_home | default('/var/lib/infer-gateway'),
+      '/var/log/audit']
+     + ([git_broker_home | default('/var/lib/git-broker')] if git_broker_enabled | default(false) else []) }}
+# The doors the dev account is meant to reach: the negative probes are worth nothing without them.
+audit_doors: >-
+  {{ (([inference_gateway_port | default(4000)] if inference_gateway_enabled | default(true) else
+      [inference_gateway_upstream_url | default('http://127.0.0.1:11434') | urlsplit('port') | default(11434, true)])
+     + ([git_broker_ssh_port | default(2222)] if git_broker_enabled | default(false) else [])
+     + (dev_egress_loopback_extra_ports | default([]))) | map('string') | list }}
+# Admin routes are probed with their real method: a GET on a POST route proves nothing.
+audit_gateway_admin_probes:
+  - "GET/health/liveliness"
+  - "GET/metrics"
+  - "GET/key/info"
+  - "POST/key/generate"
+  - "POST/key/update"
+  - "POST/key/delete"
+  - "GET/user/info"

@@ -1,0 +1,7 @@
+---
+# Collections the play needs on the control node. `timezone`, `ufw` and `git_config` all come from
+# community.general: without it the play fails at the first of them, and ansible-lint reports three
+# unknown-module errors that look like code defects.
+collections:
+  - name: community.general
+    version: ">=10.0.0"

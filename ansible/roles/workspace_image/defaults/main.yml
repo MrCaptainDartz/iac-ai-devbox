@@ -1,0 +1,9 @@
+---
+# The sandbox image: built on this VM by buildah, loaded into microsandbox, and rebuilt only when its
+# recipe changed — the `docker compose up` behaviour, without a builder on anyone's laptop.
+workspace_image_src: "{{ playbook_dir }}/../image/workspace"
+workspace_image_tag: "{{ devbox_workspace_image | default('devbox/workspace:1') }}"
+workspace_image_state_dir: "/var/lib/devbox/images/workspace"
+workspace_image_builder: /usr/local/sbin/image-build
+# auto: rebuild when the recipe changed. always: rebuild every run. never: only check it is there.
+workspace_image_mode: auto

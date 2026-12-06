@@ -1,16 +1,11 @@
 ---
-# --- component configuration ---
-
 git_broker_enabled: false
-# Its own trust-zone account, and the relay IS its shell: whatever a key asks for arrives as a
-# command to a script that only knows one verb and one repository per key.
+# Dedicated account whose login shell is the relay script.
 git_broker_user: git-broker
 git_broker_home: "/var/lib/{{ git_broker_user }}"
 git_broker_service_name: git-broker-ssh
 git_broker_ssh_port: 2222
 git_broker_dev_name: "{{ dev_name }}"
-# The account that reads the forge tokens and drives microsandbox. The Orca account must not: it
-# runs model output, and a token is exactly what must not be in its reach.
 git_broker_sandbox_user: "{{ sandbox_user_name | default('devbox') }}"
 git_broker_memory_max: "64M"
 git_broker_root: /opt/git-broker
@@ -23,37 +18,9 @@ git_broker_sshd_conf: "{{ git_broker_config_dir }}/sshd.conf"
 git_broker_known_hosts: "{{ git_broker_config_dir }}/known_hosts"
 git_broker_sessions_dir: "{{ git_broker_home }}/sessions"
 
-# --- LFS over SSH ------------------------------------------------------------------------------
-# git-lfs asks the SSH server where its objects live (`git-lfs-authenticate <path> download|upload`)
-# and expects JSON: an href plus a header. That header carries a PLACEHOLDER, never a token — the
-# sandbox runtime swaps it for the real value outside the guest, for the forge's host only. The
-# broker therefore holds no HTTP credential at all, and the literal below is the contract with the
-# image: it must match the env name the sandbox gets (`FORGE_TOKEN` -> `$MSB_FORGE_TOKEN`).
-#
-# Forgejo's LFS endpoint accepts HTTP **Basic** and refuses `token`/`Bearer` (measured 2026-11-20:
-# 200 with Basic, 401 with the other two). The placeholder is therefore base64-encoded with the
-# token in the user position, which the forge accepts (`<token>:` was measured at 200); microsandbox
-# decodes the header, substitutes, and re-encodes — also measured.
+# Placeholder substituted by microsandbox outside the guest (HTTP Basic `<token>:` for Forgejo LFS).
 git_broker_lfs_placeholder: '$MSB_FORGE_TOKEN'
 git_broker_lfs_expiry_seconds: 3600
 
-# --- the real forges over SSH ----------------------------------------------------------------
-#
-# ONE account key per forge and per account. What that key may read or write is decided on the forge
-# — by the operator, in the forge's own settings — and nowhere else. The broker does not keep a list
-# of repositories: a repository exists for the broker only as a `command=` option on a session key.
-#
-#   - name: forgejo                     # the word a session line carries
-#     host: git.example.internal
-#     port: 2222
-#     ssh_user: git
-#     key_src: "~/.config/devbox/keys/forgejo-bot.key"   # never committed
-#     host_key: "[git.infra-services.local]:2222 ssh-ed25519 AAAA…"   # pinned, verbatim
+# Forge entries: { name, host, port, ssh_user, key_src, api_token_src, host_key, lfs_base }.
 git_broker_forges: []
-
-# --- what this deployment does NOT do ---------------------------------------------------------
-# The HTTP half (forge API, pull requests, LFS) went with the token proxy in Phase 14: a worktree
-# sandbox reaches the forge's API through its own credential boundary (a `msb` secret), and this
-# broker's job is the SSH transport — the only one the forge serves, and the one no proxy can
-# inject into. The broker also does not police branches: `git-receive-pack` carries them inside the
-# protocol stream, so the branch policy belongs to the forge (protected `main`, push whitelist).

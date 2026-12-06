@@ -1,0 +1,45 @@
+[Unit]
+Description=Paseo ADE daemon ({{ paseo_server_service_name }})
+Documentation=https://paseo.sh/docs
+# Start behind dev-egress so no child process ever starts unfiltered.
+After=network-online.target dev-egress.service inference-gateway.service user-runtime-dir@{{ paseo_server_uid.stdout }}.service
+Wants=network-online.target user-runtime-dir@{{ paseo_server_uid.stdout }}.service
+
+[Service]
+Type=simple
+User={{ paseo_server_user }}
+Group={{ paseo_server_user }}
+Environment=HOME={{ paseo_server_user_home }}
+Environment=PATH=/opt/paseo-bin:{{ paseo_server_node_root }}/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+Environment=PASEO_HOME={{ paseo_server_user_home }}/.paseo
+Environment=PASEO_LISTEN={{ paseo_server_listen_list }}
+Environment=PASEO_WEB_UI_ENABLED=true
+Environment=PASEO_RELAY_ENABLED=false
+EnvironmentFile={{ paseo_server_config_dir }}/daemon.env
+WorkingDirectory={{ paseo_server_user_home }}
+ExecStart={{ paseo_server_node_root }}/bin/paseo daemon run
+Restart=always
+RestartSec=5
+
+# NoNewPrivileges omitted intentionally so paseo-msb can invoke whitelisted sudo devbox-workspace.
+ProtectSystem=strict
+ReadWritePaths={{ paseo_server_user_home }} -/run/user/{{ paseo_server_uid.stdout }}
+{% if devbox_msb_enabled | default(false) %}
+ReadWritePaths=/home/{{ sandbox_user_name }}
+{% endif %}
+{% if git_broker_enabled | default(false) %}
+ReadWritePaths={{ git_broker_home | default('/var/lib/git-broker') }}
+{% endif %}
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+LockPersonality=true
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+UMask=0027
+LogRateLimitIntervalSec=0
+MemoryMax={{ paseo_server_memory_max }}
+TasksMax={{ paseo_server_tasks_max }}
+
+[Install]
+WantedBy=multi-user.target

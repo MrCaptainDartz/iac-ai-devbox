@@ -1,27 +1,20 @@
 ---
-# defaults file for dev_egress
 dev_egress_filter_enabled: true
 dev_egress_dev_name: "{{ dev_name }}"
 dev_egress_ruleset_path: /etc/nftables/dev-egress.nft
 dev_egress_service_name: dev-egress
 dev_egress_nft_binary: /usr/sbin/nft
-# Doors the agent may reach, per protocol; anything else on the loopback is dropped. 22 and 53 are
-# never doors (with the gateway off its upstream port is one); extra doors: dev_egress_loopback_extra_ports.
-#
-# Since the Devbox dropped the L7 proxy (Phase 14: microVMs, sbx policy), the agent zone reaches the
-# PUBLIC internet directly. What the filter keeps is the part a proxy used to enforce: it can never
-# reach the inside. `dev_egress_internal_ranges` is that refusal, and it is the reason the filter
-# still exists.
+
+# Allowed loopback TCP doors for the paseo account (22 and 53 are never doors).
 dev_egress_loopback_extra_ports: []
 dev_egress_loopback_allowed_ports: >-
   {{ (([inference_gateway_port | default(4000)] if inference_gateway_enabled | default(true) else
       [inference_gateway_upstream_url | default('http://127.0.0.1:11434') | urlsplit('port') | default(11434, true)])
-     + ([git_broker_ssh_port | default(2222)] if git_broker_enabled | default(false) else [])
+     + ([paseo_server_port | default(6767)] if paseo_server_enabled | default(false) else [])
      + (dev_egress_loopback_extra_ports | default([]))
      + (devbox_workspace_ssh_ports | default([]) if devbox_msb_enabled | default(false) else [])) | map('string') | list }}
-# Everything the agent zone must never reach: the LAN, Proxmox, the production inference server,
-# the cluster, and IPv6 equivalents. The operator's own subnet is in here on purpose — egress to the
-# LAN is not a dev need, and it is the pivot a manipulated model would look for.
+
+# Internal ranges always blocked from the agent zone.
 dev_egress_internal_ranges:
   - 10.0.0.0/8
   - 172.16.0.0/12
@@ -31,10 +24,8 @@ dev_egress_internal_ranges:
 dev_egress_internal_ranges6:
   - fe80::/10
   - fc00::/7
-# Name resolution is a full outbound path, so it is declared rather than allowed wholesale: the
-# resolver from /etc/resolv.conf, or this variable when the deployment pins one.
+
 dev_egress_resolvers: []
-# No component speaks UDP: empty means every loopback UDP packet is dropped.
 dev_egress_loopback_allowed_udp_ports: []
 dev_egress_log_prefix: "dev-egress-drop: "
 dev_egress_log_rate: "6/minute"

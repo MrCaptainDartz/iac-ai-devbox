@@ -1,0 +1,31 @@
+{
+  "daemon": {
+    "listen": "{{ paseo_server_listen_list }}",
+    "relay": {
+      "enabled": false
+    },
+    "hostnames": {{ (paseo_server_hostnames + [paseo_server_bind, '127.0.0.1', 'localhost', 'host.microsandbox.internal']) | unique | to_json }},
+    "tools": {
+      "enabled": true,
+      "groups": {
+        "orchestration": true,
+        "schedules": true,
+        "changeRequests": true,
+        "browser": false
+      }
+    }
+  },
+  "features": {
+    "webUi": {
+      "enabled": true
+    }
+  },
+  "pluginsEnabled": true,
+  "plugins": {
+    "paseo-msb": {
+      "source": "directory",
+      "path": "{{ paseo_server_plugin_dir }}",
+      "enabled": true
+    }
+  }
+}

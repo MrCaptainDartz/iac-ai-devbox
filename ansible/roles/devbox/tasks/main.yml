@@ -1,22 +1,10 @@
 ---
-# tasks file for devbox_msb
-
 - name: Assert this role knows where to find the runtime assets
   ansible.builtin.assert:
     that:
       - ansible_facts['architecture'] == 'x86_64'
-    fail_msg: >-
-      devbox_msb pins the linux-x86_64 build of msb and libkrunfw. On
-      {{ ansible_facts['architecture'] }} those assets do not exist: add the architecture before
-      deploying this role elsewhere.
+    fail_msg: "devbox pins linux-x86_64 assets; update URLs for {{ ansible_facts['architecture'] }}."
 
-# The forge API tokens: what a sandbox uses to open its pull request and move LFS objects. One per
-# forge, like the SSH key — a deployment with two forges has two identities to revoke, not one.
-# They stay on the host, readable by the dev account (the helper that builds the sandbox reads the
-# one of the sandbox's forge) and by no sandbox: the guest only ever sees the placeholder `msb`
-# substitutes for it.
-# Everything a sandbox needs from the host lives here: the forge tokens, and later the SSH material
-# the recipe mounts read-only. The dev account may read it; no sandbox mounts the directory whole.
 - name: Create the sandbox configuration directory
   ansible.builtin.file:
     path: /etc/devbox
@@ -36,35 +24,13 @@
   become: false
   when: item.api_token_src | default('') | length > 0
 
-# A missing token is reported, not fatal: a rebuild must not wait on an operator, and the two
-# features that need it (pull request, LFS objects) say so in the audit instead of failing a play.
 - name: Report a forge whose API token is missing
   ansible.builtin.debug:
-    msg: >-
-      {{ item.item.api_token_src }} is missing: sandboxes on forge '{{ item.item.name }}' cannot open
-      a pull request or move LFS objects yet. Drop that forge's API token there (scope
-      write:repository) and run the play again.
+    msg: "{{ item.item.api_token_src }} is missing: sandboxes on '{{ item.item.name }}' will boot without forge API token."
   loop: "{{ devbox_forge_tokens.results | default([]) }}"
   loop_control:
     label: "{{ item.item.name | default('?') }}"
   when: not (item.stat.exists | default(false))
-
-# The first version of this role installed `forge-<name>.token`; a stale copy of a credential is
-# worse than no copy, so the retired names go with the new ones in place.
-- name: Remove token files under a retired name
-  ansible.builtin.find:
-    paths: /etc/devbox
-    patterns: 'forge-*.token'
-    file_type: file
-  register: devbox_retired_tokens
-
-- name: Delete the retired token files
-  ansible.builtin.file:
-    path: "{{ item.path }}"
-    state: absent
-  loop: "{{ devbox_retired_tokens.files | default([]) }}"
-  loop_control:
-    label: "{{ item.path }}"
 
 - name: Install each forge's API token where the workspace helper reads it
   ansible.builtin.copy:
@@ -79,9 +45,7 @@
   when: item.stat.exists | default(false)
   no_log: true
 
-# Trusting the forge's internal CA is a precondition of everything that follows: the sandbox's TLS
-# interception verifies the upstream against the host store, so an untrusted CA turns into a hang
-# (measured 25/11/2026), not an error.
+# msb TLS interception verifies forge certs against the host trust store.
 - name: Look for the internal CA
   ansible.builtin.stat:
     path: "{{ devbox_internal_ca_src }}"
@@ -95,10 +59,7 @@
   ansible.builtin.assert:
     that:
       - devbox_internal_ca_stat.stat.exists | default(false)
-    fail_msg: >-
-      {{ devbox_internal_ca_src }} is missing: without it the sandbox cannot verify the forge's TLS
-      certificate, and the API call the agent makes would hang instead of failing. Put the root CA
-      there (it is deliberately not committed) or point devbox_internal_ca_src elsewhere.
+    fail_msg: "{{ devbox_internal_ca_src }} is missing; place the root CA there or unset devbox_internal_ca_src."
   run_once: true
   when: devbox_internal_ca_src | default('') | length > 0
 
@@ -128,8 +89,6 @@
     group: root
     mode: '0700'
 
-# Verified before installation: this binary boots virtual machines with KVM access, so it is the
-# most privileged artefact the play downloads.
 - name: Download the msb runtime and its kernel library
   ansible.builtin.get_url:
     url: "{{ item }}"
@@ -173,7 +132,6 @@
   loop_control:
     label: "{{ item.dest }}"
 
-# The launcher finds its kernel library through this variable; every unit that runs msb sets it too.
 - name: Publish the runtime on PATH
   ansible.builtin.template:
     src: microsandbox.sh.j2
@@ -182,13 +140,13 @@
     group: root
     mode: '0644'
 
-- name: Put the agent in the KVM group
+- name: Put the sandbox account in the KVM group
   ansible.builtin.user:
     name: "{{ devbox_msb_dev_name }}"
     groups: "{{ devbox_msb_kvm_group }}"
     append: true
 
-- name: Read the runtime's own diagnosis, as the agent
+- name: Read msb doctor output as the sandbox account
   ansible.builtin.command:
     cmd: "{{ devbox_msb_binary }} doctor"
   become: true
@@ -201,25 +159,16 @@
   changed_when: false
   failed_when: false
 
-# The effect, not the installation: KVM reachable *as the agent*, which is what the sandboxes need.
-- name: Assert the runtime can reach KVM in the agent zone
+- name: Assert msb can reach KVM as the sandbox account
   vars:
-    # `msb doctor` writes its report on STDERR (measured: stdout is empty, len=0), like the rest of
-    # the CLI's progress and diagnostics. Both streams, or the check reads nothing and passes blind.
+    # msb doctor writes its diagnostics to stderr.
     report: "{{ (devbox_msb_doctor.stdout | default('')) ~ (devbox_msb_doctor.stderr | default('')) }}"
   ansible.builtin.assert:
     that:
       - devbox_msb_doctor.rc | default(1) == 0
-      # 'read/write' rather than the line label: the table pads with characters a substring match
-      # would have to reproduce exactly, and the value is what we care about.
       - "'read/write' in report"
       - "'permission denied' not in report"
-    fail_msg: >-
-      `msb doctor` does not see a usable KVM device for {{ devbox_msb_dev_name }}:
-      {{ devbox_msb_doctor.stdout | default('') | trim }}
-      {{ devbox_msb_doctor.stderr | default('') | trim }}
-      A sandbox cannot boot without it — check that the guest CPU exposes virtualization
-      (`cpu_type = "host"` in iac/terraform.tfvars) and that the account is in the kvm group.
+    fail_msg: "msb doctor cannot access /dev/kvm as {{ devbox_msb_dev_name }}: {{ report | trim }}"
 
 - name: Deploy the workspace helper
   ansible.builtin.template:
@@ -230,20 +179,19 @@
     mode: '0755'
   when: devbox_msb_enabled | default(false)
 
-# Nothing is pre-declared: a workspace exists because a recipe created one, and the forge decided
-# whether the clone was allowed. This directory holds them, and dies with the VM.
-- name: Create the workspace root
+- name: Create workspace root, PM memory, and restricted msb state directories
   ansible.builtin.file:
-    path: "{{ devbox_workspace_root }}"
+    path: "{{ item.path }}"
     state: directory
     owner: "{{ devbox_msb_dev_name }}"
-    group: "{{ devbox_shared_group }}"
-    mode: '0750'
+    group: "{{ item.group }}"
+    mode: "{{ item.mode }}"
+  loop:
+    - { path: "{{ devbox_workspace_root }}", group: "{{ devbox_shared_group }}", mode: '0750' }
+    - { path: "{{ devbox_workspace_pm_memory_dir }}", group: "{{ devbox_shared_group }}", mode: '0750' }
+    - { path: "/home/{{ devbox_msb_dev_name }}/.microsandbox", group: "{{ devbox_msb_dev_name }}", mode: '0700' }
   when: devbox_msb_enabled | default(false)
 
-# The harness settings, and the profile overlays the helper merges into them. One base file, one
-# small delta per profile: `interactive` adds the extension that asks the operator a question and
-# waits for an answer — which is exactly what an autonomous sandbox must not do.
 - name: Create the harness settings directory
   ansible.builtin.file:
     path: /etc/devbox/pi/profiles
@@ -268,8 +216,6 @@
     group: "{{ devbox_msb_dev_name }}"
     mode: '0644'
 
-# A USER unit: the helper starts it as the agent account with no sudo, and linger (set by dev_user)
-# keeps it across logouts. A system unit would need a sudoers rule per start, for no gain.
 - name: Create the user unit directory
   ansible.builtin.file:
     path: "{{ devbox_workspace_unit_dir }}"
@@ -288,14 +234,14 @@
     mode: '0644'
   when: devbox_msb_enabled | default(false)
 
-- name: Read the agent account uid, for its runtime directory
+- name: Read the sandbox account uid
   ansible.builtin.command:
     cmd: "id -u {{ devbox_msb_dev_name }}"
   register: devbox_dev_uid
   changed_when: false
   when: devbox_msb_enabled | default(false)
 
-- name: Reload the agent account's systemd manager
+- name: Reload the sandbox account's systemd manager
   ansible.builtin.command:
     cmd: "systemctl --user daemon-reload"
   become: true
@@ -305,16 +251,13 @@
   changed_when: true
   when: devbox_msb_enabled | default(false)
 
-# Orca authenticates to a sandbox's SSH endpoint with its own key. msb authorises keys per runtime
-# (one file in the sandbox account's home), so this is one entry for all workspaces — and it is
-# made idempotent by reading that file first, because the command appends.
-- name: Read Orca's endpoint public key
+- name: Read Paseo's endpoint public key
   ansible.builtin.slurp:
     src: "/home/{{ dev_name }}/.ssh/endpoint_ed25519.pub"
-  register: devbox_orca_endpoint_pub
+  register: devbox_orchestrator_endpoint_pub
   when: devbox_msb_enabled | default(false)
 
-- name: Read the runtime's authorised keys
+- name: Read msb's authorised keys
   ansible.builtin.command:
     cmd: "cat /home/{{ devbox_msb_dev_name }}/.microsandbox/ssh/authorized_keys"
   become: true
@@ -324,20 +267,18 @@
   failed_when: false
   when: devbox_msb_enabled | default(false)
 
-- name: Authorise Orca's endpoint key for the sandboxes
+- name: Authorise Paseo's endpoint key for msb
   ansible.builtin.command:
-    cmd: "{{ devbox_msb_binary }} ssh authorize --key {{ (devbox_orca_endpoint_pub.content | b64decode | trim).split(' ')[0:2] | join(' ') | quote }}"
+    cmd: "{{ devbox_msb_binary }} ssh authorize --key {{ (devbox_orchestrator_endpoint_pub.content | b64decode | trim).split(' ')[0:2] | join(' ') | quote }}"
   become: true
   become_user: "{{ devbox_msb_dev_name }}"
   environment:
     MSB_LIBKRUNFW_PATH: "{{ devbox_msb_libkrunfw }}"
   when:
     - devbox_msb_enabled | default(false)
-    - (devbox_orca_endpoint_pub.content | b64decode | trim).split(' ')[1] not in (devbox_msb_authorized.stdout | default(''))
+    - (devbox_orchestrator_endpoint_pub.content | b64decode | trim).split(' ')[1] not in (devbox_msb_authorized.stdout | default(''))
 
-# The helper's own diagnosis, run as the account that will use it: a helper that works only as root
-# is a helper that fails on the first recipe.
-- name: Report the workspace helper's diagnosis
+- name: Run devbox-workspace doctor as the sandbox account
   ansible.builtin.command:
     cmd: "{{ devbox_workspace_helper }} doctor"
   become: true
@@ -349,19 +290,9 @@
   failed_when: false
   when: devbox_msb_enabled | default(false)
 
-- name: Assert the workspace helper sees its runtime, its relay and a forge token
+- name: Assert devbox-workspace doctor succeeded
   ansible.builtin.assert:
     that:
       - devbox_workspace_doctor.rc | default(1) == 0
-    fail_msg: >-
-      'devbox-workspace doctor' failed:
-      {{ (devbox_workspace_doctor.stderr | default('')) | truncate(400) }}
+    fail_msg: "'devbox-workspace doctor' failed: {{ (devbox_workspace_doctor.stderr | default('')) | truncate(400) }}"
   when: devbox_msb_enabled | default(false)
-
-# The workspace endpoints are the only ports Orca dials into this host, and the only opening this
-# role adds: 22 and 6768 are declared elsewhere. Nothing else in the range may appear without a
-# matching service, which the audit checks.
-- name: Open the workspace endpoint range
-  ansible.builtin.command: ufw allow {{ devbox_workspace_ssh_port_base }}:{{ devbox_workspace_ssh_port_base | int + devbox_workspace_ssh_port_span | int - 1 }}/tcp
-  register: devbox_ufw_range
-  changed_when: "'Rule added' in devbox_ufw_range.stdout"

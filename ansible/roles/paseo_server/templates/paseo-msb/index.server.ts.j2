@@ -1,0 +1,471 @@
+import { execFile } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { createConnection } from "node:net";
+import { basename, dirname, resolve } from "node:path";
+import { promisify } from "node:util";
+import { defineAgentTool, type PluginLaunchWrap, type PluginServerContext } from "@getpaseo/plugin/server";
+import { z } from "zod";
+
+const execFileAsync = promisify(execFile);
+
+const SANDBOX_USER = {{ sandbox_user_name | to_json }};
+const HELPER_BIN = {{ devbox_workspace_helper | default('/usr/local/bin/devbox-workspace') | to_json }};
+const WRAP_BIN = {{ paseo_server_wrap_binary | to_json }};
+const IMPORT_BIN = "/usr/local/bin/devbox-import";
+const PASEO_BIN = {{ (paseo_server_node_root ~ '/bin/paseo') | to_json }};
+const SSH_HOST = {{ devbox_workspace_ssh_host | default('127.0.0.1') | to_json }};
+const PROJECTS_ROOT = resolve({{ paseo_server_repos_root | to_json }});
+const PM_ROOT = resolve({{ paseo_server_pm_root | to_json }});
+const WORK_ROOT = resolve({{ devbox_workspace_root | default('/home/' ~ sandbox_user_name ~ '/work') | to_json }});
+const STATE_FILE = resolve({{ (paseo_server_user_home ~ '/.paseo/msb-workspaces.json') | to_json }});
+const FORGES_FILE = resolve({{ (paseo_server_config_dir ~ '/forges.json') | to_json }});
+const REPO_RE = /^([A-Za-z0-9][A-Za-z0-9._-]*\/[A-Za-z0-9][A-Za-z0-9._-]*)$/;
+
+type SandboxMode = "code" | "pm";
+interface DeclaredForge { name: string; host: string; port: number; }
+interface SandboxRecord {
+  instance: string;
+  mode: SandboxMode;
+  port: number;
+  projectRoot: string;
+  sessionsDir: string;
+  forge: string;
+  repo: string;
+  url?: string;
+  branch: string;
+  createdAt: string;
+}
+type StateMap = Record<string, SandboxRecord>;
+interface ProjectEntry { projectId?: string; id?: string; rootPath?: string; path?: string; cwd?: string; }
+
+function readJsonFile<T>(path: string, fallback: T): T {
+  try {
+    return existsSync(path) ? (JSON.parse(readFileSync(path, "utf8")) as T) : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+const readState = (): StateMap => {
+  const s = readJsonFile<unknown>(STATE_FILE, {});
+  return s && typeof s === "object" && !Array.isArray(s) ? (s as StateMap) : {};
+};
+
+function writeState(state: StateMap): void {
+  mkdirSync(dirname(STATE_FILE), { recursive: true, mode: 0o700 });
+  const tmp = `${STATE_FILE}.${process.pid}.${Date.now()}.tmp`;
+  writeFileSync(tmp, `${JSON.stringify(state, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
+  renameSync(tmp, STATE_FILE);
+}
+
+const readForges = (): DeclaredForge[] => {
+  const f = readJsonFile<unknown>(FORGES_FILE, []);
+  return Array.isArray(f) ? (f as DeclaredForge[]) : [];
+};
+
+function isInside(child: string, parent: string): boolean {
+  const c = resolve(child), p = resolve(parent);
+  return c === p || c.startsWith(`${p}/`);
+}
+
+function findSandboxForPath(targetPath: string | null | undefined): SandboxRecord | null {
+  if (!targetPath) return null;
+  const resolved = resolve(targetPath);
+  return Object.values(readState()).find((r) => isInside(resolved, r.projectRoot)) ?? null;
+}
+
+async function runHelper(args: string[], timeoutMs = 25_000): Promise<string> {
+  const { stdout } = await execFileAsync("sudo", ["-n", "-u", SANDBOX_USER, HELPER_BIN, ...args], {
+    timeout: timeoutMs,
+    maxBuffer: 4 * 1024 * 1024,
+  });
+  return stdout.trim();
+}
+
+// Invoked only on host-owned PROJECTS_ROOT repos (never guest-writable clones).
+async function safeHostGit(cwd: string, args: string[]): Promise<string> {
+  const { stdout } = await execFileAsync(
+    "/usr/bin/git",
+    [
+      "-C", cwd,
+      "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
+      "-c", "core.sshCommand=/bin/false", "-c", "credential.helper=",
+      "-c", "gpg.program=/bin/false", "-c", "gpg.ssh.program=/bin/false",
+      "-c", "log.showSignature=false",
+      ...args,
+    ],
+    { timeout: 10_000 },
+  );
+  return stdout.trim();
+}
+
+function extractOwnerRepo(pathPart: string): string | null {
+  const m = pathPart.replace(/^\/+/, "").replace(/\.git$/, "").match(REPO_RE);
+  if (!m) return null;
+  const [owner, name] = m[1].split("/");
+  return owner === "." || owner === ".." || name === "." || name === ".." ? null : m[1];
+}
+
+function parseRepoOrigin(originUrl: string, forges: DeclaredForge[]): {
+  forge: string; repo?: string; url?: string; label: string;
+} {
+  const trimmed = originUrl.trim();
+  if (/^(ssh|https):\/\//i.test(trimmed)) {
+    let parsed: URL;
+    try { parsed = new URL(trimmed); } catch { throw new Error(`Invalid origin URL '${trimmed}'.`); }
+    const hostname = parsed.hostname.toLowerCase();
+    const port = parsed.port ? Number(parsed.port) : null;
+    const ownerRepo = extractOwnerRepo(parsed.pathname);
+
+    for (const f of forges) {
+      if (hostname !== f.host.toLowerCase()) continue;
+      if (parsed.protocol === "ssh:" && port !== null && f.port && port !== f.port) continue;
+      if (!ownerRepo) throw new Error(`Cannot extract owner/name from forge URL '${trimmed}'.`);
+      return { forge: f.name, repo: ownerRepo, label: ownerRepo };
+    }
+    if (parsed.protocol === "https:") {
+      return { forge: "public", url: trimmed, label: ownerRepo ?? basename(parsed.pathname, ".git") };
+    }
+    throw new Error(`Unsupported SSH origin host '${hostname}'.`);
+  }
+
+  const scp = trimmed.match(/^(?:[A-Za-z0-9._-]+@)?([A-Za-z0-9.-]+):(.+)$/);
+  if (scp) {
+    const hostname = scp[1].toLowerCase(), ownerRepo = extractOwnerRepo(scp[2]);
+    const match = forges.find((f) => hostname === f.host.toLowerCase());
+    if (match && ownerRepo) return { forge: match.name, repo: ownerRepo, label: ownerRepo };
+  }
+  throw new Error(`Unsupported origin URL '${trimmed}': must match a declared forge or https:// URL.`);
+}
+
+const sanitizeBranch = (raw: string | undefined, fallback: string): string =>
+  (raw ?? "").trim().replace(/[^A-Za-z0-9._/-]+/g, "-").replace(/^[-./]+|[-./]+$/g, "") || fallback;
+
+function sanitizeSlug(raw: string | undefined, fallback: string): string {
+  const cleaned = (raw ?? "").trim().replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^[-.]+|[-.]+$/g, "");
+  return !cleaned || cleaned === "." || cleaned === ".." ? fallback : cleaned;
+}
+
+const makeInstanceSlug = (): string =>
+  `w${Math.floor(Date.now() / 1000).toString(36)}${randomBytes(3).toString("hex")}`.slice(0, 24);
+
+function isTcpReachable(port: number, timeoutMs = 400): Promise<boolean> {
+  return new Promise((done) => {
+    const sock = createConnection({ host: SSH_HOST, port });
+    const finish = (ok: boolean) => { sock.removeAllListeners(); sock.destroy(); done(ok); };
+    sock.setTimeout(timeoutMs, () => finish(false));
+    sock.once("connect", () => finish(true));
+    sock.once("error", () => finish(false));
+  });
+}
+
+async function refreshSandboxState(): Promise<StateMap> {
+  try {
+    const list = JSON.parse(await runHelper(["ls", "--json"], 10_000)) as Array<
+      Partial<SandboxRecord> & { instance: string; port: number; projectRoot: string; forge: string; repo: string; branch: string; created?: string }
+    >;
+    const next: StateMap = {};
+    for (const item of list) {
+      if (!item.projectRoot) continue;
+      next[item.projectRoot] = {
+        instance: item.instance,
+        mode: item.mode === "pm" || item.projectRoot.includes("/_pm/") ? "pm" : "code",
+        port: item.port,
+        projectRoot: item.projectRoot,
+        sessionsDir: item.sessionsDir ?? `${dirname(item.projectRoot)}/.devbox/sessions`,
+        forge: item.forge,
+        repo: item.repo,
+        ...(item.url ? { url: item.url } : {}),
+        branch: item.branch,
+        createdAt: item.created ?? new Date().toISOString(),
+      };
+    }
+    writeState(next);
+    return next;
+  } catch {
+    return readState();
+  }
+}
+
+async function resolveSandbox(cwd: string | null | undefined): Promise<SandboxRecord | null> {
+  if (!cwd) return null;
+  const cached = findSandboxForPath(cwd);
+  if (cached) return cached;
+  if (isInside(cwd, WORK_ROOT)) {
+    await refreshSandboxState();
+    return findSandboxForPath(cwd);
+  }
+  return null;
+}
+
+function requireSandboxOrThrow(record: SandboxRecord | null, cwd: string | null | undefined, action: string): SandboxRecord {
+  if (!record) {
+    throw new Error(`[paseo-msb] Refused ${action} for '${cwd ?? "(unknown)"}': host execution is disabled.`);
+  }
+  return record;
+}
+
+async function ensureSandboxRunning(record: SandboxRecord): Promise<SandboxRecord> {
+  if (await isTcpReachable(record.port)) return record;
+  const parsed = JSON.parse(await runHelper(["resume", record.instance], 25_000)) as { connection?: { port?: number }; port?: number };
+  const port = parsed.connection?.port ?? parsed.port ?? record.port;
+  if (port !== record.port) {
+    const state = readState();
+    const updated: SandboxRecord = { ...record, port };
+    state[record.projectRoot] = updated;
+    writeState(state);
+    return updated;
+  }
+  return record;
+}
+
+const buildWrap = (kind: "agent" | "terminal" | "command", record: SandboxRecord, cwd: string): PluginLaunchWrap =>
+  [WRAP_BIN, kind, record.mode, record.instance, String(record.port), cwd, record.sessionsDir || "-"];
+
+const sandboxMeta = (record: SandboxRecord) => ({
+  mode: record.mode,
+  instance: record.instance,
+  port: record.port,
+  sessionsDir: record.sessionsDir,
+  repo: record.repo,
+  branch: record.branch,
+});
+
+async function listProjectsSafe(paseo: { projects: { list: () => Promise<unknown> } }): Promise<ProjectEntry[]> {
+  try {
+    const res = await paseo.projects.list();
+    if (Array.isArray(res)) return res as ProjectEntry[];
+    const obj = res as { projects?: ProjectEntry[]; entries?: ProjectEntry[] } | null;
+    return obj?.projects ?? obj?.entries ?? [];
+  } catch {
+    return [];
+  }
+}
+
+async function ensureProjectId(
+  paseo: { projects: { list: () => Promise<unknown> } },
+  sourcePath: string,
+  existingProjectId?: string,
+): Promise<string | undefined> {
+  if (existingProjectId) return existingProjectId;
+  const target = resolve(sourcePath);
+  const match = (await listProjectsSafe(paseo)).find((p) => {
+    const candidate = p.rootPath ?? p.path ?? p.cwd;
+    return candidate ? resolve(candidate) === target : false;
+  });
+  if (match) return match.projectId ?? match.id;
+  try {
+    const { stdout } = await execFileAsync(PASEO_BIN, ["project", "create", target, "--json"], { timeout: 10_000 });
+    const parsed = JSON.parse(stdout) as { projectId?: string; id?: string };
+    return parsed.projectId ?? parsed.id;
+  } catch {
+    return undefined;
+  }
+}
+
+const importProjectTool = defineAgentTool({
+  name: "devbox_import_project",
+  title: "Import Devbox Project",
+  description: `Import a declared forge repo (forge + repo) or public HTTPS repo (url) into ${PROJECTS_ROOT} and register it in Paseo.`,
+  input: z.object({
+    forge: z.string().regex(/^[a-z0-9][a-z0-9-]{0,31}$/).optional(),
+    repo: z.string().regex(REPO_RE).optional(),
+    url: z.string().regex(/^https:\/\/[A-Za-z0-9._:/-]+$/).optional(),
+  }),
+  async execute(input, { paseo }) {
+    const args = input.url
+      ? ["--url", input.url, ...(input.repo ? ["--repo", input.repo] : [])]
+      : input.forge && input.repo
+        ? ["--forge", input.forge, "--repo", input.repo]
+        : null;
+    if (!args) return { isError: true, text: "Provide { url } or { forge, repo }." };
+
+    try {
+      const { stdout } = await execFileAsync(IMPORT_BIN, args, { timeout: 60_000, maxBuffer: 2 * 1024 * 1024 });
+      const destPath = stdout.trim().split("\n").pop()?.trim() ?? "";
+      const projectId = destPath ? await ensureProjectId(paseo, destPath) : undefined;
+      return {
+        text: `Imported project at ${destPath}${projectId ? ` (projectId=${projectId})` : ""}.`,
+        structuredContent: { path: destPath, projectId: projectId ?? null },
+      };
+    } catch (err) {
+      return { isError: true, text: `devbox-import failed: ${err instanceof Error ? err.message : String(err)}` };
+    }
+  },
+});
+
+export default function contribute(server: PluginServerContext) {
+  const disposers: Array<() => void> = [];
+  void refreshSandboxState();
+
+  disposers.push(
+    server.addHook("workspace.create.before", async ({ request }, { paseo }) => {
+      let sourcePath: string | null = null;
+      let projectId: string | undefined;
+      let requestedBranch: string | undefined;
+      let requestedRef: string | undefined;
+
+      if (request.source.kind === "directory") {
+        sourcePath = resolve(request.source.path);
+        projectId = request.source.projectId;
+        const existing = await resolveSandbox(sourcePath);
+        if (existing) {
+          return { ...request, metadata: { ...(request.metadata ?? {}), "paseo-msb": sandboxMeta(existing) } };
+        }
+      } else if (request.source.kind === "worktree") {
+        projectId = request.source.projectId;
+        requestedBranch = request.source.branchName ?? request.source.worktreeSlug;
+        requestedRef = request.source.refName ?? request.source.baseBranch;
+        if (request.source.cwd) {
+          sourcePath = resolve(request.source.cwd);
+        } else if (projectId) {
+          const match = (await listProjectsSafe(paseo)).find((p) => (p.projectId ?? p.id) === projectId);
+          const matchPath = match?.rootPath ?? match?.path ?? match?.cwd;
+          sourcePath = matchPath ? resolve(matchPath) : null;
+        }
+      } else {
+        throw new Error("[paseo-msb] Refused unsupported workspace source kind: host workspaces are disabled.");
+      }
+
+      if (!sourcePath) throw new Error("[paseo-msb] Refused workspace creation: missing source project path.");
+
+      const parentSandbox = await resolveSandbox(sourcePath);
+      const rawProfile = request.metadata?.["paseo-msb.profile"];
+      const effectiveMode: SandboxMode =
+        rawProfile === "pm" || rawProfile === "code"
+          ? rawProfile
+          : isInside(sourcePath, PM_ROOT) || parentSandbox?.mode === "pm"
+            ? "pm"
+            : isInside(sourcePath, PROJECTS_ROOT) || parentSandbox?.mode === "code"
+              ? "code"
+              : (() => { throw new Error(`[paseo-msb] Refused workspace creation for '${sourcePath}': must be under ${PROJECTS_ROOT} or ${PM_ROOT}.`); })();
+
+      // Enforce approved roots and prevent a PM sandbox from acting as a host-side git source.
+      if (effectiveMode === "code" && !isInside(sourcePath, PROJECTS_ROOT) && parentSandbox?.mode !== "code") {
+        throw new Error(`[paseo-msb] Refused Code microVM for '${sourcePath}': must be under ${PROJECTS_ROOT}.`);
+      }
+      if (effectiveMode === "pm" && !isInside(sourcePath, PM_ROOT) && !isInside(sourcePath, PROJECTS_ROOT) && !parentSandbox) {
+        throw new Error(`[paseo-msb] Refused PM microVM for '${sourcePath}': must be under ${PM_ROOT} or ${PROJECTS_ROOT}.`);
+      }
+
+      if (!parentSandbox) projectId = await ensureProjectId(paseo, sourcePath, projectId);
+      const instance = makeInstanceSlug();
+
+      let helperArgs: string[];
+      let recordForge: string, recordRepo: string, recordBranch: string, recordUrl = "";
+
+      if (effectiveMode === "pm") {
+        recordForge = "none";
+        recordRepo = `_pm/${sanitizeSlug(basename(sourcePath), "pm")}`;
+        recordBranch = sanitizeBranch(requestedBranch ?? request.title, `pm-${instance}`);
+        helperArgs = ["create", "--mode", "pm", "--repo", recordRepo, "--branch", recordBranch, "--instance", instance];
+      } else {
+        let parsedOrigin: { forge: string; repo?: string; url?: string; label: string };
+        let sha = "";
+
+        if (parentSandbox?.mode === "code") {
+          if (parentSandbox.forge === "public") {
+            if (!parentSandbox.url) throw new Error(`[paseo-msb] Missing recorded URL for public sandbox '${parentSandbox.instance}'.`);
+            parsedOrigin = { forge: "public", url: parentSandbox.url, label: parentSandbox.repo };
+          } else {
+            parsedOrigin = { forge: parentSandbox.forge, repo: parentSandbox.repo, label: parentSandbox.repo };
+          }
+        } else {
+          if (!existsSync(resolve(sourcePath, ".git"))) {
+            throw new Error(`[paseo-msb] Code profile requires a Git repository in ${sourcePath}.`);
+          }
+          parsedOrigin = parseRepoOrigin(await safeHostGit(sourcePath, ["remote", "get-url", "origin"]), readForges());
+          if (requestedRef) sha = await safeHostGit(sourcePath, ["rev-parse", `${requestedRef}^{commit}`]).catch(() => "");
+        }
+
+        recordForge = parsedOrigin.forge;
+        recordRepo = parsedOrigin.label;
+        recordUrl = parsedOrigin.url ?? "";
+        recordBranch = sanitizeBranch(requestedBranch ?? request.title, `task-${instance}`);
+        helperArgs = [
+          "create", "--mode", "code", "--forge", parsedOrigin.forge,
+          "--branch", recordBranch, "--instance", instance,
+          ...(parsedOrigin.repo ? ["--repo", parsedOrigin.repo] : parsedOrigin.url ? ["--url", parsedOrigin.url] : []),
+          ...(sha && /^[0-9a-f]{7,40}$/.test(sha) ? ["--sha", sha] : []),
+        ];
+      }
+
+      const created = JSON.parse(await runHelper(helperArgs, 28_000)) as {
+        instance: string; mode?: SandboxMode; url?: string; projectRoot: string; sessionsDir?: string; connection: { port: number };
+      };
+      const record: SandboxRecord = {
+        instance: created.instance ?? instance,
+        mode: created.mode ?? effectiveMode,
+        port: created.connection.port,
+        projectRoot: resolve(created.projectRoot),
+        sessionsDir: created.sessionsDir ?? `${dirname(resolve(created.projectRoot))}/.devbox/sessions`,
+        forge: recordForge,
+        repo: recordRepo,
+        ...((created.url || recordUrl) ? { url: created.url || recordUrl } : {}),
+        branch: recordBranch,
+        createdAt: new Date().toISOString(),
+      };
+
+      const state = readState();
+      state[record.projectRoot] = record;
+      writeState(state);
+
+      return {
+        ...request,
+        source: { kind: "directory" as const, path: record.projectRoot, ...(projectId ? { projectId } : {}) },
+        title: request.title ?? recordBranch,
+        metadata: { ...(request.metadata ?? {}), "paseo-msb": sandboxMeta(record) },
+      };
+    }),
+  );
+
+  disposers.push(
+    server.addHook("agent.open.before", async ({ request }) => {
+      const live = await ensureSandboxRunning(requireSandboxOrThrow(await resolveSandbox(request.cwd), request.cwd, "agent.open"));
+      const wrap = buildWrap("agent", live, request.cwd);
+      if (live.mode !== "pm") return { ...request, wrap };
+      return {
+        ...request,
+        wrap,
+        tools: [...(request.tools ?? []), importProjectTool],
+        appendSystemPrompt: [
+          ...(request.appendSystemPrompt ?? []),
+          `Isolated PM orchestrator microVM: use Paseo MCP tools + devbox_import_project (imports into ${PROJECTS_ROOT}) and /pm-memory for persistent AGENTS.md/notes. Workspaces under ${PROJECTS_ROOT} automatically run in isolated code microVMs.`,
+        ],
+      };
+    }),
+  );
+
+  for (const [hook, kind] of [
+    ["terminal.create.before", "terminal"],
+    ["command.run.before", "command"],
+  ] as const) {
+    disposers.push(
+      server.addHook(hook, async ({ request }) => {
+        const live = await ensureSandboxRunning(requireSandboxOrThrow(await resolveSandbox(request.cwd), request.cwd, hook));
+        return { ...request, wrap: buildWrap(kind, live, request.cwd) };
+      }),
+    );
+  }
+
+  disposers.push(
+    server.addHook("workspace.archive.after", async ({ workspace }) => {
+      const meta = workspace.metadata?.["paseo-msb"] as { instance?: string } | undefined;
+      const instance = meta?.instance ?? (await resolveSandbox(workspace.cwd))?.instance;
+      if (!instance) return;
+      try {
+        await runHelper(["destroy", instance], 25_000);
+      } catch (err) {
+        console.error(`[paseo-msb] failed to destroy sandbox ${instance}:`, err);
+      }
+      const state = readState();
+      for (const [key, val] of Object.entries(state)) {
+        if (val.instance === instance) delete state[key];
+      }
+      writeState(state);
+    }),
+  );
+
+  return () => { for (const dispose of disposers) dispose(); };
+}

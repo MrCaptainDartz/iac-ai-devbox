@@ -1,7 +1,5 @@
 [Unit]
 Description=Sandbox SSH endpoint for workspace %i (microsandbox)
-# A user unit: the helper starts it without sudo, and linger (set by dev_user) keeps it across
-# logouts. The agent zone's filter comes first, exactly as for the Orca runtime.
 After=network-online.target dev-egress.service
 Wants=network-online.target
 
@@ -13,10 +11,7 @@ ExecStart={{ devbox_workspace_helper }} serve %i
 Restart=always
 RestartSec=5
 TimeoutStopSec=10
-
-# This is a USER unit: the manager runs as the agent account, which holds no capability, so
-# `CapabilityBoundingSet=` cannot be applied (measured: 218/CAPABILITIES, restart loop). What a user
-# unit can promise is kept; the microVM's boundary is the microVM.
+# User unit: CapabilityBoundingSet cannot be set without privileges.
 NoNewPrivileges=true
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 UMask=0027

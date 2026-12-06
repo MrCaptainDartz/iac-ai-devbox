@@ -13,7 +13,7 @@
         state: present
         timeout: 600
 
-    # Checked before the filter is lifted: a run failing here would leave the agent zone open.
+    # Checked before egress/roles so a misconfigured deployment fails fast.
     - name: Pre-flight check that the inference gateway has an alias table
       ansible.builtin.assert:
         that:
@@ -22,7 +22,7 @@
         fail_msg: "inference_gateway_enabled with no alias table: declare inference_gateway_models, or set the flag to false (README)."
       when: inference_gateway_enabled | default(true)
 
-    # Never doors: checked before the filter is lifted, so a bad declaration cannot open the zone.
+    # Port 22 and 53 are never allowed as loopback doors for the agent zone.
     - name: Pre-flight check that 22 and 53 are not declared as loopback doors
       ansible.builtin.assert:
         that:
@@ -105,37 +105,24 @@
     - developer_config
     - security_hardening
     - dev_user
-    # The sandbox account comes from the split: the Orca account owns the orchestrator and runs
-    # model output, this one owns microsandbox and holds the forge tokens. Neither can read the
-    # other's home, and KVM belongs to the second only. It exists before the components that hand
-    # it anything (the relay's forge table, the tokens, microsandbox).
+    # Sandbox account owns /dev/kvm, msb, and forge tokens; must exist before git_broker/devbox.
     - role: sandbox_user
       when: devbox_msb_enabled | default(false)
-    # The image every workspace boots: built here by buildah when its recipe changed, loaded into
-    # microsandbox, and recorded by digest.
-    - role: workspace_image
-      when: devbox_msb_enabled | default(false)
     - firewall
-    # The egress filter goes on BEFORE anything that runs as the agent, and it is never lifted: it
-    # allows the public internet (Phase 14), so provisioning no longer needs a window. Doors come
-    # from the flags, not from what happens to be running, so the ruleset is complete from the start.
+    # Loaded before any agent-zone service starts.
     - dev_egress
     - uv
     - role: ollama
       when: ollama_enabled | default(true)
     - inference_gateway
     - git_broker
-    # The ADE runtime, in the agent zone: it executes model-produced code and holds no secret.
-    # Its unit declares After=dev-egress.service, so it starts behind the filter, not beside it.
-    - role: orca_server
-      when: orca_server_enabled | default(false)
-    # The TLS face of that runtime: `orca serve` cannot terminate TLS, so wss:// needs a proxy.
-    - role: orca_tls
-      when: orca_server_enabled | default(false)
-    # The worktree sandboxes: one microVM per project, booted by libkrun, reached by Orca over SSH.
+    # Deployed before workspace_image and paseo_server so msb and helper scripts exist first.
     - role: devbox
       when: devbox_msb_enabled | default(false)
-    # Local visibility: execve audit trail for the agent uid, and the invariant monitor.
+    - role: workspace_image
+      when: devbox_msb_enabled | default(false)
+    - role: paseo_server
+      when: paseo_server_enabled | default(false)
     - dev_audit
   post_tasks:
     - name: Check if a reboot is required
@@ -143,7 +130,6 @@
         path: /var/run/reboot-required
       register: reboot_required_file
 
-    # A VM that does not survive its own reboots can turn this off: the play ends on the running kernel.
     - name: Reboot machine to apply pending kernel updates
       ansible.builtin.reboot:
         msg: "Rebooting machine to apply pending kernel updates"

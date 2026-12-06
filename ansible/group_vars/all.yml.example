@@ -1,65 +1,26 @@
 ---
-# Global variables for the project — the Devbox profile.
-# This is the example shipped with the repository: copy it to all.yml and edit the deployment's own
-# values there (inventory, forge, models). Nothing below names a real host, model or key.
+# Copy to all.yml and fill in deployment-specific values (inventory, forge, models).
 
-# --- Agent zone -------------------------------------------------------------------------------
-
-# The orchestrator account. It runs the Orca runtime, its terminals and its bots — so it runs model
-# output, and it must be able to reach nothing that matters: not the relay's key, not the provider's
-# key, not the forge tokens (those belong to the sandbox account).
-dev_name: "orca"
-# The sandbox account: microsandbox, the workspaces, the forge tokens. Its own role.
+# Orchestrator account (Paseo daemon + plugin); holds no secrets and no /dev/kvm access.
+dev_name: "paseo"
+# Sandbox account (msb microVMs, /dev/kvm, /etc/devbox/*.token).
 sandbox_user_name: "devbox"
-# Extra public keys for the agent account (the admin's are copied by security_hardening).
 dev_ssh_keys: []
-# The agent zone is reachable over SSH from the operator only; no forwarding, no agent forwarding.
 ssh_allow_tcp_forwarding: false
-# Sources fail2ban never bans. The SSH jail is aggressive: declare the control node and the operator's
-# workstation here, or a run that opens many sessions bans them for an hour.
 security_hardening_fail2ban_ignoreip: "127.0.0.1/8 ::1"
 
-# --- Egress -----------------------------------------------------------------------------------
-# The filter is the socle: the agent uid and its subuid ranges reach the loopback only, and only the
-# doors declared by the components below. It is not widened by the proxy.
 dev_egress_filter_enabled: true
-# Extra loopback doors for the agent zone (22 and 53 are refused by a pre-flight assertion).
-# 6768: the Orca API, so a `00-atlas` orchestrator running INSIDE a sandbox can drive it.
-# Reachable is not authorised — Orca authenticates every call with a device token — but this is a
-# deliberate change from "never a door", and the trade is written in the README.
-# Doors the orchestrator account may reach on the loopback. `6768` was one while an orchestrator ran
-# inside a sandbox and drove the Orca API; measured 2026-11-25, the CLI talks over unix sockets, so
-# nothing in the zone needs it. It is a listener for paired clients, not a door.
 dev_egress_loopback_extra_ports: []
-# There is no internal-range exception to declare: the account that reaches a forge's API is the
-# sandbox account (see sandbox_user_name), and that account is not filtered — its egress is bounded
-# by microsandbox's own per-sandbox policy.
 
-# --- Orca: the ADE runtime every client pairs with (Phase 12) ----------------------------------
-# `orca serve` runs under the dev account: it owns the projects, the worktrees and the sandboxes,
-# and it holds no secret. Its port is a LAN door for the operator, never a door of the agent zone.
-orca_server_enabled: true
-orca_server_port: 6768
-# The runtime has no --host flag: UFW is the control. Declare the networks that may pair with it —
-# the operator's LAN, never the containers, never 0.0.0.0/0 (a pre-flight assertion refuses it).
-# The pairing address is the one a client dials; the default is the VM's default-route address.
-# orca_server_pairing_address: "10.20.53.3"
-# Where the project checkouts live (default: <agent home>/projects, writable by the runtime).
-# orca_server_repos_root: "/home/orca/projects"
+paseo_server_enabled: true
+paseo_server_port: 6767
+# Source CIDR allowed through UFW to reach Paseo (never 0.0.0.0/0).
+paseo_server_ufw_allow_from: "10.0.0.0/8"
+paseo_server_hostnames:
+  - "devbox.local"
 
-# --- Secrecy accounts ---------------------------------------------------------------------------
-# Two accounts hold a secret, each created by its own role and named after its component:
-# `infer-gateway` (provider key) and `git-broker` (deployment key). They never run model-produced
-# code, and the dev account cannot read their homes — the audit checks it.
-
-# --- Sandboxes: one microVM per workspace (Phase 14) ------------------------------------------
-# microsandbox (`msb`): libkrun/KVM, no account, no daemon. The runtime is installed by the role;
-# this block is only what the deployment must agree on — the port range Orca dials, which is both a
-# declared loopback door for the agent zone and the set of listeners the audit expects.
-#
-# Nothing is pre-declared here: a workspace exists because a recipe created one, and the forge
-# decided whether the clone was allowed. There is no project list to keep in step with reality.
 devbox_msb_enabled: true
+devbox_workspace_ssh_host: "127.0.0.1"
 devbox_workspace_ssh_port_base: 2300
 devbox_workspace_ssh_port_span: 100
 devbox_workspace_ssh_ports: >-
@@ -67,75 +28,28 @@ devbox_workspace_ssh_ports: >-
            (devbox_workspace_ssh_port_base | int) + (devbox_workspace_ssh_port_span | int))
      | map('string') | list }}
 
-# --- System -----------------------------------------------------------------------------------
-
-# `uv` on the host: the trust zone's virtualenvs and the lint toolchain build their own interpreters,
-# and no host-side process runs Python. No Node either — Orca bundles its runtime, `msb` is static.
-
 system_timezone_value: "Europe/Paris"
-
-# Additional system packages (e.g. ["zsh", "fish"]).
 essential_packages_extra: []
+system_reboot_on_kernel_update: true
 
-# The deterministic verification toolchain — opentofu, tflint, ansible-lint, trivy, sops, age,
-# gitleaks, ast-grep (sg), jq — installed system-wide, so an `.agents/verify.sh` can call them and
-# the agent zone can run them without fetching anything at review time. Versions are pinned in the
-# role, each release asset verified against its publisher's checksum file.
-
-# --- Inference ---------------------------------------------------------------------------------
-# Ollama is kept as the authenticated CLIENT for the :cloud models: no model runs on this VM. The
-# heavy local inference server is reserved for the production agents, which are allowed to read
-# secrets; a Devbox is not.
 ollama_enabled: true
-# The :cloud models require an account: `ollama signin` is interactive, so the first deployment
-# stops here by design (see TODO §3, Phase 11).
-# An interactive stop, not a requirement: `false` keeps a rebuild of the VM unattended, and the
-# signin becomes a one-liner when convenient (`ssh orca@<vm> ollama signin`). Until it is done, the
-# inference path answers 401 — the audit reports it as pending, it does not fail on it.
 ollama_signin_required: false
-# :cloud only — no local model. Each entry is pulled by the role.
-# Exactly the models the aliases above name: a model pulled and never referenced is a download
-# nobody uses, and a referenced model that is not pulled is an alias that fails at request time.
 ollama_models:
   - deepseek-v4.1-flash:1017-cloud
   - kimi-k3.1-pro:cloud
 
-# The agent asks for a ROLE, never for a provider model. Two aliases matter to the harness:
-# `author` writes, `verifier` reviews in a blank context — and they must belong to different model
-# families, or the second opinion is the first opinion again.
 inference_gateway_enabled: true
 inference_gateway_port: 4000
 inference_gateway_upstream_url: "http://127.0.0.1:11434"
 inference_gateway_models:
-  - alias: author
-    model: "ollama_chat/kimi-k2.7-code:cloud"
-  - alias: verifier
-    model: "ollama_chat/kimi-k3.1-pro:cloud"
-  # A third family, for a second interrogation round or a cheap pass.
-  - alias: verifier-alt
+  - alias: fast-cloud
     model: "ollama_chat/deepseek-v4.1-flash:1017-cloud"
+  - alias: deep-cloud
+    model: "ollama_chat/kimi-k3.1-pro:cloud"
 inference_gateway_debug_logging: false
 inference_gateway_log_prompts: false
 
-
-# --- Git broker: the agent proposes, never applies --------------------------------------------
-# The agent's own git, behind a loopback SSH façade. Each workspace holds a key that opens nothing:
-# the relay recognises it and re-originates the session with the forge's account key. What that key
-# may read or write is decided ON THE FORGE, by the operator, so there is no repository list to keep
-# in step with reality. A missing account key is generated and the play stops once, so its public
-# half can be registered.
-#
-#   - name: forgejo                       # the word a session line carries
-#     host: git.example.internal
-#     port: 22
-#     ssh_user: git
-#     key_src: "{{ playbook_dir }}/output/forgejo-bot.key"
-#     api_token_src: "{{ playbook_dir }}/files/forgejo.token"   # PR + LFS, scope write:repository
-#     host_key: "[git.example.internal]:22 ssh-ed25519 AAAA…"   # pinned, verbatim (ssh-keyscan)
+# Forge entries: { name, host, port, ssh_user, key_src, api_token_src, host_key, lfs_base }.
 git_broker_enabled: true
 git_broker_ssh_port: 2222
 git_broker_forges: []
-
-# --- System ------------------------------------------------------------------------------------
-# A VM that must survive its own reboots can turn this off: the play ends on the running kernel.
-system_reboot_on_kernel_update: true

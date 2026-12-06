@@ -1,28 +1,14 @@
-# Agent zone egress filtering (Ansible Managed) — loaded by dev-egress.service, never nftables.service (it flushes UFW).
-#
-# Policy since Phase 14: the public internet is REACHABLE (the Devbox dropped its L7 proxy; the
-# worktree sandboxes are microVMs whose egress is bounded by sbx's own policy), and the INSIDE is
-# not. The two rules that matter are the loopback allowlist (declared doors only) and the internal
-# ranges below — the LAN, Proxmox, the production inference server, the cluster.
-
-# `destroy` first: re-applying is atomic and idempotent, with no unfiltered window.
+# Loaded by dev-egress.service (never nftables.service, which flushes UFW).
 destroy table inet dev_egress
 
 table inet dev_egress {
   chain output {
-    # priority -50: before UFW's OUTPUT (priority 0); a base-chain drop is terminal.
+    # Priority -50 runs before UFW OUTPUT (priority 0).
     type filter hook output priority -50; policy accept;
 
-    # Replies to an inbound connection are not egress. Without this, a LAN client reaches a service
-    # running under the agent uid (orca serve), completes its handshake, and every reply is dropped
-    # by the rules below — the port looks dead. `established,related` only: no new outbound
-    # connection is opened, and a dropped SYN never reaches ESTABLISHED, so this admits nothing the
-    # ingress did not already accept.
+    # Admit replies to inbound LAN connections (e.g. Paseo clients) without allowing new outbound SYN.
     meta skuid { {{ dev_egress_uids }} } ct state established,related accept
 
-    # Names go to the declared resolver and nowhere else: /etc/resolv.conf on this image points at
-    # systemd-resolved's stub (127.0.0.53), which forwards under its own uid. This must precede the
-    # loopback drops — the stub is on the loopback, and 53 is still not a general door.
 {% if dev_egress_resolver_addresses | length > 0 %}
 {% for resolver in dev_egress_resolver_addresses %}
     meta skuid { {{ dev_egress_uids }} } ip daddr {{ resolver }} udp dport 53 accept
@@ -30,63 +16,44 @@ table inet dev_egress {
 {% endfor %}
 {% endif %}
 
-    # Declared doors only, per protocol; anything else on the loopback is dropped and logged.
-    # 22 and 53 are never doors (with the gateway off its upstream port is one); ICMP/SCTP are ungoverned.
 {% if dev_egress_loopback_allowed_ports | length > 0 %}
     meta skuid { {{ dev_egress_uids }} } ip daddr 127.0.0.0/8 tcp dport != { {{ dev_egress_loopback_allowed_ports | join(', ') }} } \
-      limit rate {{ dev_egress_log_rate }} burst {{ dev_egress_log_burst }} packets \
-      log prefix "{{ dev_egress_log_prefix }}"
+      limit rate {{ dev_egress_log_rate }} burst {{ dev_egress_log_burst }} packets log prefix "{{ dev_egress_log_prefix }}"
     meta skuid { {{ dev_egress_uids }} } ip daddr 127.0.0.0/8 tcp dport != { {{ dev_egress_loopback_allowed_ports | join(', ') }} } counter drop
     meta skuid { {{ dev_egress_uids }} } ip6 daddr ::1 tcp dport != { {{ dev_egress_loopback_allowed_ports | join(', ') }} } \
-      limit rate {{ dev_egress_log_rate }} burst {{ dev_egress_log_burst }} packets \
-      log prefix "{{ dev_egress_log_prefix }}"
+      limit rate {{ dev_egress_log_rate }} burst {{ dev_egress_log_burst }} packets log prefix "{{ dev_egress_log_prefix }}"
     meta skuid { {{ dev_egress_uids }} } ip6 daddr ::1 tcp dport != { {{ dev_egress_loopback_allowed_ports | join(', ') }} } counter drop
 {% else %}
-    # No door at all: the whole loopback TCP side is dropped rather than left open.
     meta skuid { {{ dev_egress_uids }} } ip daddr 127.0.0.0/8 meta l4proto tcp \
-      limit rate {{ dev_egress_log_rate }} burst {{ dev_egress_log_burst }} packets \
-      log prefix "{{ dev_egress_log_prefix }}"
+      limit rate {{ dev_egress_log_rate }} burst {{ dev_egress_log_burst }} packets log prefix "{{ dev_egress_log_prefix }}"
     meta skuid { {{ dev_egress_uids }} } ip daddr 127.0.0.0/8 meta l4proto tcp counter drop
     meta skuid { {{ dev_egress_uids }} } ip6 daddr ::1 meta l4proto tcp \
-      limit rate {{ dev_egress_log_rate }} burst {{ dev_egress_log_burst }} packets \
-      log prefix "{{ dev_egress_log_prefix }}"
+      limit rate {{ dev_egress_log_rate }} burst {{ dev_egress_log_burst }} packets log prefix "{{ dev_egress_log_prefix }}"
     meta skuid { {{ dev_egress_uids }} } ip6 daddr ::1 meta l4proto tcp counter drop
 {% endif %}
 {% if dev_egress_loopback_allowed_udp_ports | length > 0 %}
     meta skuid { {{ dev_egress_uids }} } ip daddr 127.0.0.0/8 udp dport != { {{ dev_egress_loopback_allowed_udp_ports | join(', ') }} } \
-      limit rate {{ dev_egress_log_rate }} burst {{ dev_egress_log_burst }} packets \
-      log prefix "{{ dev_egress_log_prefix }}"
+      limit rate {{ dev_egress_log_rate }} burst {{ dev_egress_log_burst }} packets log prefix "{{ dev_egress_log_prefix }}"
     meta skuid { {{ dev_egress_uids }} } ip daddr 127.0.0.0/8 udp dport != { {{ dev_egress_loopback_allowed_udp_ports | join(', ') }} } counter drop
     meta skuid { {{ dev_egress_uids }} } ip6 daddr ::1 udp dport != { {{ dev_egress_loopback_allowed_udp_ports | join(', ') }} } \
-      limit rate {{ dev_egress_log_rate }} burst {{ dev_egress_log_burst }} packets \
-      log prefix "{{ dev_egress_log_prefix }}"
+      limit rate {{ dev_egress_log_rate }} burst {{ dev_egress_log_burst }} packets log prefix "{{ dev_egress_log_prefix }}"
     meta skuid { {{ dev_egress_uids }} } ip6 daddr ::1 udp dport != { {{ dev_egress_loopback_allowed_udp_ports | join(', ') }} } counter drop
 {% else %}
-    # No UDP door is declared: the whole loopback UDP side is dropped, name resolution included.
     meta skuid { {{ dev_egress_uids }} } ip daddr 127.0.0.0/8 meta l4proto udp \
-      limit rate {{ dev_egress_log_rate }} burst {{ dev_egress_log_burst }} packets \
-      log prefix "{{ dev_egress_log_prefix }}"
+      limit rate {{ dev_egress_log_rate }} burst {{ dev_egress_log_burst }} packets log prefix "{{ dev_egress_log_prefix }}"
     meta skuid { {{ dev_egress_uids }} } ip daddr 127.0.0.0/8 meta l4proto udp counter drop
     meta skuid { {{ dev_egress_uids }} } ip6 daddr ::1 meta l4proto udp \
-      limit rate {{ dev_egress_log_rate }} burst {{ dev_egress_log_burst }} packets \
-      log prefix "{{ dev_egress_log_prefix }}"
+      limit rate {{ dev_egress_log_rate }} burst {{ dev_egress_log_burst }} packets log prefix "{{ dev_egress_log_prefix }}"
     meta skuid { {{ dev_egress_uids }} } ip6 daddr ::1 meta l4proto udp counter drop
 {% endif %}
 
-    # Never the inside: RFC1918, CGNAT, link-local, and their IPv6 equivalents. There is no
-    # exception to carry, because the account that reaches the forge's API — the sandbox account —
-    # is not filtered at all. This is the control a proxy used to give — it survives the proxy, at the network
-    # layer, for every process of the zone whatever namespace it runs in.
 {% for range in dev_egress_internal_ranges %}
     meta skuid { {{ dev_egress_uids }} } ip daddr {{ range }} \
-      limit rate {{ dev_egress_log_rate }} burst {{ dev_egress_log_burst }} packets \
-      log prefix "{{ dev_egress_log_prefix }}"
+      limit rate {{ dev_egress_log_rate }} burst {{ dev_egress_log_burst }} packets log prefix "{{ dev_egress_log_prefix }}"
     meta skuid { {{ dev_egress_uids }} } ip daddr {{ range }} counter drop
 {% endfor %}
 {% for range in dev_egress_internal_ranges6 %}
     meta skuid { {{ dev_egress_uids }} } ip6 daddr {{ range }} counter drop
 {% endfor %}
-
-    # Everything else is the public internet: accepted, no proxy in the path any more.
   }
 }

@@ -1,0 +1,65 @@
+#!/bin/bash
+# Import a forge or public HTTPS repo into Paseo's projects folder without holding keys.
+set -euo pipefail
+
+PROJECTS_ROOT={{ paseo_server_repos_root | quote }}
+SANDBOX_USER={{ sandbox_user_name | quote }}
+HELPER={{ devbox_workspace_helper | default('/usr/local/bin/devbox-workspace') | quote }}
+PASEO_BIN={{ (paseo_server_node_root ~ '/bin/paseo') | quote }}
+DAEMON_ENV={{ (paseo_server_config_dir ~ '/daemon.env') | quote }}
+
+repo_ok() {
+  [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || return 1
+  local a="${1%%/*}" b="${1#*/}"
+  [ "$a" != "." ] && [ "$a" != ".." ] && [ "$b" != "." ] && [ "$b" != ".." ]
+}
+
+register_paseo_project() {
+  if [ -r "$DAEMON_ENV" ]; then
+    set -a
+    # shellcheck disable=SC1090
+    source "$DAEMON_ENV"
+    set +a
+  fi
+  "$PASEO_BIN" project create "$1" --json >/dev/null 2>&1 || true
+}
+
+forge="" repo="" url=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --forge) forge="${2:-}"; shift 2 ;;
+    --repo)  repo="${2:-}"; shift 2 ;;
+    --url)   url="${2:-}"; shift 2 ;;
+    *) echo "usage: devbox-import (--forge <name> --repo <owner/name> | --url <https-url>)" >&2; exit 2 ;;
+  esac
+done
+
+if [ -n "$url" ]; then
+  [[ "$url" =~ ^https://[A-Za-z0-9._:/-]+$ ]] || { echo "devbox-import: url must be https://" >&2; exit 2; }
+  repo="${repo:-$(printf '%s' "${url%.git}" | grep -oE '[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$' || true)}"
+  repo_ok "$repo" || { echo "devbox-import: repo must be owner/name (got '$repo')" >&2; exit 2; }
+  dest="$PROJECTS_ROOT/$repo"
+  [ ! -e "$dest" ] || { echo "devbox-import: $dest already exists" >&2; exit 1; }
+  mkdir -p "$(dirname "$dest")"
+  GIT_LFS_SKIP_SMUDGE=1 GIT_TERMINAL_PROMPT=0 git -c core.hooksPath=/dev/null clone --quiet "$url" "$dest"
+  git -C "$dest" config core.hooksPath /nonexistent-hooks
+  register_paseo_project "$dest"
+  printf '%s\n' "$dest"
+  exit 0
+fi
+
+[ -n "$forge" ] && [ -n "$repo" ] || { echo "usage: devbox-import (--forge <name> --repo <owner/name> | --url <https-url>)" >&2; exit 2; }
+repo_ok "$repo" || { echo "devbox-import: repo must be owner/name (got '$repo')" >&2; exit 2; }
+dest="$PROJECTS_ROOT/$repo"
+[ ! -e "$dest" ] || { echo "devbox-import: $dest already exists" >&2; exit 1; }
+
+out="$(sudo -n -u "$SANDBOX_USER" "$HELPER" import --forge "$forge" --repo "$repo")"
+slug="$(printf '%s' "$out" | jq -r '.slug')"
+src="$(printf '%s' "$out" | jq -r '.path')"
+trap 'sudo -n -u "$SANDBOX_USER" "$HELPER" cleanup-import "$slug" >/dev/null 2>&1 || true' EXIT
+
+mkdir -p "$(dirname "$dest")"
+cp -a "$src" "$dest"
+chmod -R u+rwX,go-w "$dest"
+register_paseo_project "$dest"
+printf '%s\n' "$dest"

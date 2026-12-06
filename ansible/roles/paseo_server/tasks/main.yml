@@ -1,0 +1,367 @@
+---
+
+- name: Assert this role knows where to find the Node.js asset
+  ansible.builtin.assert:
+    that:
+      - ansible_facts['architecture'] == 'x86_64'
+    fail_msg: >-
+      paseo_server pins the linux-x64 Node.js release. On {{ ansible_facts['architecture'] }}
+      update paseo_server_node_url and paseo_server_node_sha256 before deploying.
+
+- name: Read the runtime user's uid
+  ansible.builtin.command:
+    cmd: "id -u {{ paseo_server_user }}"
+  register: paseo_server_uid
+  changed_when: false
+  when: paseo_server_enabled | default(false)
+
+- name: Create the download cache directory
+  ansible.builtin.file:
+    path: "{{ paseo_server_download_dir }}"
+    state: directory
+    owner: root
+    group: root
+    mode: '0700'
+  when: paseo_server_enabled | default(false)
+
+- name: Download the pinned Node.js archive
+  ansible.builtin.get_url:
+    url: "{{ paseo_server_node_url }}"
+    dest: "{{ paseo_server_download_dir }}/node-v{{ paseo_server_node_version }}-linux-x64.tar.xz"
+    checksum: "sha256:{{ paseo_server_node_sha256 }}"
+    owner: root
+    group: root
+    mode: '0600'
+  when: paseo_server_enabled | default(false)
+
+- name: Create the Node.js install root
+  ansible.builtin.file:
+    path: "{{ paseo_server_node_root }}"
+    state: directory
+    owner: root
+    group: root
+    mode: '0755'
+  when: paseo_server_enabled | default(false)
+
+- name: Install Node.js into /opt/node
+  ansible.builtin.command:
+    cmd: >-
+      tar -xJf {{ paseo_server_download_dir }}/node-v{{ paseo_server_node_version }}-linux-x64.tar.xz
+      -C {{ paseo_server_node_root }} --strip-components=1
+    creates: "{{ paseo_server_node_root }}/bin/node"
+  when: paseo_server_enabled | default(false)
+
+- name: Publish Node.js, npm, Paseo, and Pi on PATH
+  ansible.builtin.copy:
+    dest: /etc/profile.d/paseo-node.sh
+    owner: root
+    group: root
+    mode: '0644'
+    content: |
+      export PATH="{{ paseo_server_node_root }}/bin:$PATH"
+  when: paseo_server_enabled | default(false)
+
+- name: Check installed Paseo CLI version
+  ansible.builtin.command:
+    cmd: "{{ paseo_server_node_root }}/bin/paseo --version"
+  register: paseo_installed_version
+  changed_when: false
+  failed_when: false
+  when: paseo_server_enabled | default(false)
+
+- name: Install pinned @getpaseo/cli
+  ansible.builtin.command:
+    cmd: >-
+      {{ paseo_server_node_root }}/bin/npm install --global --no-audit --no-fund
+      @getpaseo/cli@{{ paseo_server_version }}
+  environment:
+    PATH: "{{ paseo_server_node_root }}/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+  when:
+    - paseo_server_enabled | default(false)
+    - paseo_server_version not in (paseo_installed_version.stdout | default(''))
+  notify: Restart Paseo server
+
+- name: Check installed Pi CLI version
+  ansible.builtin.command:
+    cmd: "{{ paseo_server_node_root }}/bin/pi --version"
+  register: paseo_pi_installed_version
+  changed_when: false
+  failed_when: false
+  when: paseo_server_enabled | default(false)
+
+- name: Install pinned @earendil-works/pi-coding-agent on host
+  ansible.builtin.command:
+    cmd: >-
+      {{ paseo_server_node_root }}/bin/npm install --global --no-audit --no-fund
+      @earendil-works/pi-coding-agent@{{ paseo_server_pi_version }}
+  environment:
+    PATH: "{{ paseo_server_node_root }}/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+  when:
+    - paseo_server_enabled | default(false)
+    - paseo_server_pi_version not in (paseo_pi_installed_version.stdout | default(''))
+  notify: Restart Paseo server
+
+- name: Ensure Node.js and global npm packages are readable and executable by non-root users
+  ansible.builtin.command:
+    cmd: "chmod -R a+rX {{ paseo_server_node_root }}"
+  changed_when: false
+  when: paseo_server_enabled | default(false)
+
+- name: Symlink paseo and pi into /usr/local/bin
+  ansible.builtin.file:
+    src: "{{ paseo_server_node_root }}/bin/{{ item }}"
+    dest: "/usr/local/bin/{{ item }}"
+    state: link
+    force: true
+  loop:
+    - node
+    - npm
+    - paseo
+    - pi
+  when: paseo_server_enabled | default(false)
+
+- name: Ensure local output directory exists
+  ansible.builtin.file:
+    path: "{{ paseo_server_password_file | dirname }}"
+    state: directory
+    mode: '0700'
+  delegate_to: localhost
+  become: false
+  when:
+    - paseo_server_enabled | default(false)
+    - paseo_server_password | length == 0
+
+- name: Check for an existing generated Paseo password
+  ansible.builtin.stat:
+    path: "{{ paseo_server_password_file }}"
+  register: paseo_password_file_stat
+  delegate_to: localhost
+  become: false
+  when:
+    - paseo_server_enabled | default(false)
+    - paseo_server_password | length == 0
+
+- name: Generate a persistent Paseo daemon password when absent
+  ansible.builtin.shell:
+    cmd: "umask 077 && openssl rand -base64 24 | tr -d '/+=' > {{ paseo_server_password_file | quote }}"
+  delegate_to: localhost
+  become: false
+  when:
+    - paseo_server_enabled | default(false)
+    - paseo_server_password | length == 0
+    - not (paseo_password_file_stat.stat.exists | default(false))
+  changed_when: true
+
+- name: Resolve the effective Paseo daemon password
+  ansible.builtin.set_fact:
+    paseo_server_effective_password: >-
+      {{ paseo_server_password if (paseo_server_password | length > 0)
+         else (lookup('ansible.builtin.file', paseo_server_password_file) | trim) }}
+  no_log: true
+  when: paseo_server_enabled | default(false)
+
+- name: Create Paseo configuration directory
+  ansible.builtin.file:
+    path: "{{ paseo_server_config_dir }}"
+    state: directory
+    owner: root
+    group: "{{ paseo_server_user }}"
+    mode: '0750'
+  when: paseo_server_enabled | default(false)
+
+- name: Write Paseo daemon password environment file
+  ansible.builtin.copy:
+    content: "PASEO_PASSWORD={{ paseo_server_effective_password }}\n"
+    dest: "{{ paseo_server_config_dir }}/daemon.env"
+    owner: root
+    group: "{{ paseo_server_user }}"
+    mode: '0640'
+  no_log: true
+  when: paseo_server_enabled | default(false)
+  notify: Restart Paseo server
+
+- name: Publish non-secret forge host mapping for the paseo-msb plugin
+  ansible.builtin.copy:
+    content: >-
+      {{ (git_broker_forges | default([]))
+         | map('dict2items')
+         | map('selectattr', 'key', 'in', ['name', 'host', 'port'])
+         | map('items2dict')
+         | list | to_nice_json }}
+    dest: "{{ paseo_server_config_dir }}/forges.json"
+    owner: root
+    group: root
+    mode: '0644'
+  when: paseo_server_enabled | default(false)
+
+- name: Create Paseo home, projects, PM, and Pi config directories
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: directory
+    owner: "{{ paseo_server_user }}"
+    group: "{{ paseo_server_user }}"
+    mode: "{{ item.mode }}"
+  loop:
+    - { path: "{{ paseo_server_user_home }}/.paseo", mode: '0700' }
+    - { path: "{{ paseo_server_repos_root }}", mode: '0750' }
+    - { path: "{{ paseo_server_pm_root }}", mode: '0750' }
+    - { path: "{{ paseo_server_user_home }}/.pi", mode: '0700' }
+    - { path: "{{ paseo_server_user_home }}/.pi/agent", mode: '0700' }
+  when: paseo_server_enabled | default(false)
+
+- name: Deploy host-side Pi gateway configuration for catalog discovery and PM agents
+  ansible.builtin.template:
+    src: "{{ item.src }}"
+    dest: "{{ paseo_server_user_home }}/.pi/agent/{{ item.dest }}"
+    owner: "{{ paseo_server_user }}"
+    group: "{{ paseo_server_user }}"
+    mode: '0600'
+  loop:
+    - { src: host-pi-models.json.j2, dest: models.json }
+    - { src: host-pi-settings.json.j2, dest: settings.json }
+  when: paseo_server_enabled | default(false)
+
+- name: Deploy Paseo daemon configuration
+  ansible.builtin.template:
+    src: paseo-config.json.j2
+    dest: "{{ paseo_server_user_home }}/.paseo/config.json"
+    owner: "{{ paseo_server_user }}"
+    group: "{{ paseo_server_user }}"
+    mode: '0600'
+  when: paseo_server_enabled | default(false)
+  notify: Restart Paseo server
+
+- name: Deploy the devbox-wrap Launch-wrap executable
+  ansible.builtin.template:
+    src: devbox-wrap.py.j2
+    dest: "{{ paseo_server_wrap_binary }}"
+    owner: root
+    group: root
+    mode: '0755'
+  when: paseo_server_enabled | default(false)
+
+- name: Create the safe host-side wrapper directory for Paseo
+  ansible.builtin.file:
+    path: /opt/paseo-bin
+    state: directory
+    owner: root
+    group: root
+    mode: '0755'
+  when: paseo_server_enabled | default(false)
+
+- name: Deploy the safe host-side git wrapper for Paseo
+  ansible.builtin.template:
+    src: safe-git.sh.j2
+    dest: /opt/paseo-bin/git
+    owner: root
+    group: root
+    mode: '0755'
+  when: paseo_server_enabled | default(false)
+
+- name: Deploy the devbox-import helper for adding new projects without holding forge keys
+  ansible.builtin.template:
+    src: devbox-import.sh.j2
+    dest: /usr/local/bin/devbox-import
+    owner: root
+    group: root
+    mode: '0755'
+  when: paseo_server_enabled | default(false)
+
+- name: Create the paseo-msb plugin directory
+  ansible.builtin.file:
+    path: "{{ paseo_server_plugin_dir }}"
+    state: directory
+    owner: root
+    group: root
+    mode: '0755'
+  when: paseo_server_enabled | default(false)
+
+- name: Deploy the paseo-msb plugin manifest, client UI, and server hooks
+  ansible.builtin.template:
+    src: "paseo-msb/{{ item }}.j2"
+    dest: "{{ paseo_server_plugin_dir }}/{{ item }}"
+    owner: root
+    group: root
+    mode: '0644'
+  loop:
+    - paseo-plugin.json
+    - index.client.tsx
+    - index.server.ts
+  when: paseo_server_enabled | default(false)
+  notify: Restart Paseo server
+
+- name: Deploy the Paseo daemon systemd unit
+  ansible.builtin.template:
+    src: paseo-server.service.j2
+    dest: "/etc/systemd/system/{{ paseo_server_service_name }}.service"
+    owner: root
+    group: root
+    mode: '0644'
+  when: paseo_server_enabled | default(false)
+  notify:
+    - Reload systemd daemon
+    - Restart Paseo server
+
+- name: Start and enable the Paseo daemon
+  ansible.builtin.systemd_service:
+    name: "{{ paseo_server_service_name }}"
+    state: started
+    enabled: true
+    daemon_reload: true
+  when: paseo_server_enabled | default(false)
+
+- name: Flush handlers so health checks probe the configured daemon
+  ansible.builtin.meta: flush_handlers
+  when: paseo_server_enabled | default(false)
+
+- name: Wait for Paseo daemon to listen on loopback and LAN
+  ansible.builtin.wait_for:
+    host: "{{ item }}"
+    port: "{{ paseo_server_port }}"
+    timeout: 60
+  loop:
+    - "127.0.0.1"
+    - "{{ paseo_server_bind }}"
+  when: paseo_server_enabled | default(false)
+
+- name: Verify Paseo web UI answers on its HTTP port
+  ansible.builtin.command:
+    cmd: "curl -sS -o /dev/null -w '%{http_code}' -m 5 http://127.0.0.1:{{ paseo_server_port }}/"
+  register: paseo_web_probe
+  changed_when: false
+  retries: 6
+  delay: 3
+  until: paseo_web_probe.stdout in ['200', '302', '401']
+  when: paseo_server_enabled | default(false)
+
+- name: Assert Paseo UFW source CIDR is restricted (never 0.0.0.0/0 or any)
+  ansible.builtin.assert:
+    that:
+      - paseo_server_ufw_allow_from is defined
+      - paseo_server_ufw_allow_from | trim | length > 0
+      - paseo_server_ufw_allow_from | trim not in ['0.0.0.0/0', '::/0', 'any', 'Anywhere']
+    fail_msg: "paseo_server_ufw_allow_from must be a restricted private/VPN CIDR (e.g. 10.0.0.0/8), not '{{ paseo_server_ufw_allow_from }}'."
+  when: paseo_server_enabled | default(false)
+
+- name: Remove any unrestricted Paseo UFW rule before adding the scoped rule
+  ansible.builtin.command: "ufw delete allow {{ paseo_server_port }}/tcp"
+  register: paseo_ufw_del
+  changed_when: "'Rule deleted' in paseo_ufw_del.stdout"
+  failed_when: false
+  when: paseo_server_enabled | default(false)
+
+- name: Open the Paseo port in UFW for the allowed private/WireGuard CIDR only
+  ansible.builtin.command: >-
+    ufw allow from {{ paseo_server_ufw_allow_from }} to any port {{ paseo_server_port }} proto tcp
+  register: paseo_ufw
+  changed_when: "'Rule added' in paseo_ufw.stdout"
+  when: paseo_server_enabled | default(false)
+
+- name: Report the Paseo Web UI URL and password path
+  ansible.builtin.debug:
+    msg:
+      - "Paseo Web UI: http://{{ paseo_server_bind }}:{{ paseo_server_port }}/ (UFW allowed from {{ paseo_server_ufw_allow_from }})"
+      - "Paseo password file (control node): {{ paseo_server_password_file }}"
+      - "PM orchestrator project (auto-sandboxed in pm microVMs with /pm-memory): {{ paseo_server_pm_root }}"
+      - "Projects directory (auto-sandboxed in code microVMs): {{ paseo_server_repos_root }}"
+  when: paseo_server_enabled | default(false)

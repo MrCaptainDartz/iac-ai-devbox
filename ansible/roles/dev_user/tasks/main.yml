@@ -35,14 +35,14 @@
     mode: '0700'
     state: directory
 
-- name: Create the endpoint key Orca presents to sandboxes
+- name: Create the endpoint key Paseo presents to sandboxes
   ansible.builtin.command:
-    cmd: "ssh-keygen -q -t ed25519 -N '' -C orca-endpoint -f {{ dev_user_endpoint_key }}"
+    cmd: "ssh-keygen -q -t ed25519 -N '' -C paseo-endpoint -f {{ dev_user_endpoint_key }}"
     creates: "{{ dev_user_endpoint_key }}"
   become: true
   become_user: "{{ dev_name }}"
 
-- name: Keep the endpoint key private to the Orca account
+- name: Keep the endpoint key private to the Paseo account
   ansible.builtin.file:
     path: "{{ item.path }}"
     owner: "{{ dev_user_name }}"
@@ -52,10 +52,8 @@
     - { path: "{{ dev_user_endpoint_key }}", mode: '0600' }
     - { path: "{{ dev_user_endpoint_key }}.pub", mode: '0644' }
 
-# The orchestrator account gets no sudo at all. The old rule let it restart its own harness unit;
-# that unit no longer exists, and a root-adjacent right nobody needs is surface — the one exception
-# it must have (run the workspace helper as the sandbox account) is declared by `sandbox_user`.
-- name: Remove any sudoers rule left for the orchestrator account
+# No general sudo for paseo; the narrow devbox-workspace rule is managed by sandbox_user.
+- name: Remove any general sudoers file for the orchestrator account
   ansible.builtin.file:
     path: "/etc/sudoers.d/{{ dev_user_name }}"
     state: absent

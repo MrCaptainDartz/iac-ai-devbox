@@ -62,6 +62,5 @@ __pycache__/
 # The deployment's own PKI: the forge's internal root CA is delivered here, not committed.
 ansible/files/*.pem
 ansible/files/*.crt
-# Self-signed TLS material for the Orca endpoint, generated once and kept across VM rebuilds
-# (a re-import into the Mac keychain after each `tofu destroy` is the friction that kills TLS).
-ansible/files/devbox-tls/
+# Local runtime artefacts (Paseo daemon password, etc.): never committed.
+output/

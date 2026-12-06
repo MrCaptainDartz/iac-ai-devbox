@@ -1,0 +1,200 @@
+#!/usr/bin/env python3
+# Paseo Launch-wrap bridge into a msb microVM over loopback SSH (Ansible Managed).
+import io
+import json
+import os
+import shlex
+import subprocess
+import sys
+import tarfile
+import tempfile
+
+ENDPOINT_KEY = {{ paseo_server_endpoint_key | to_json }}
+HOST_NODE_BIN = {{ (paseo_server_node_root ~ "/bin") | to_json }}
+SSH_HOST = {{ devbox_workspace_ssh_host | default("127.0.0.1") | to_json }}
+PASEO_PORT = {{ paseo_server_port | default(6767) }}
+GUEST_PI_BIN = "/usr/local/bin/pi"
+SAFE_ENV_KEYS = ("TERM", "COLORTERM", "LANG", "LC_ALL", "COLUMNS", "LINES", "NO_COLOR", "FORCE_COLOR")
+TEMP_PATH_FLAGS = ("--extension", "-e", "--mcp-config", "--session")
+
+
+def die(msg: str, code: int = 1) -> None:
+    sys.stderr.write(f"devbox-wrap: {msg}\n")
+    sys.exit(code)
+
+
+def base_ssh_cmd(port: str, tty: bool) -> list[str]:
+    return [
+        "ssh", "-tt" if tty else "-T", "-q", "-F", "/dev/null", "-a", "-x",
+        "-i", ENDPOINT_KEY, "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes",
+        "-o", "ClearAllForwardings=yes", "-o", "ConnectTimeout=10",
+        "-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=3",
+        "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
+        "-o", "LogLevel=ERROR", "-p", port, f"root@{SSH_HOST}",
+    ]
+
+
+def collect_host_temp_paths(args: list[str]) -> list[str]:
+    tmp_roots = {r for p in ("/tmp", tempfile.gettempdir()) for r in (p, os.path.realpath(p))}
+    paths: list[str] = []
+
+    def maybe_add(candidate: str) -> None:
+        if not candidate or not os.path.exists(candidate):
+            return
+        real = os.path.realpath(candidate)
+        if any(real == root or real.startswith(root + os.sep) for root in tmp_roots) and candidate not in paths:
+            paths.append(candidate)
+
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg in TEMP_PATH_FLAGS and i + 1 < len(args):
+            maybe_add(args[i + 1])
+            i += 2
+            continue
+        for flag in TEMP_PATH_FLAGS:
+            if arg.startswith(f"{flag}="):
+                maybe_add(arg[len(flag) + 1 :])
+                break
+        i += 1
+    return paths
+
+
+def is_paseo_mcp_url(url: str) -> bool:
+    return any(f"{h}:{PASEO_PORT}/mcp/" in url for h in ("127.0.0.1", "localhost", "host.microsandbox.internal"))
+
+
+def filter_mcp_map(servers: dict) -> dict:
+    return {
+        k: v for k, v in servers.items()
+        if not (isinstance(v, dict) and isinstance(v.get("url"), str) and is_paseo_mcp_url(v["url"]))
+    }
+
+
+def strip_paseo_entries_from_js(text: str) -> str:
+    # Balanced JSON scan handles multiple Object.entries({...}) and values containing `})`.
+    marker, decoder, out, pos = "Object.entries(", json.JSONDecoder(), [], 0
+    while True:
+        idx = text.find(marker, pos)
+        if idx == -1:
+            out.append(text[pos:])
+            return "".join(out)
+        start = idx + len(marker)
+        out.append(text[pos:start])
+        if start < len(text) and text[start] == "{":
+            try:
+                obj, end = decoder.raw_decode(text, start)
+                if isinstance(obj, dict) and end < len(text) and text[end] == ")":
+                    out.append(json.dumps(filter_mcp_map(obj)))
+                    pos = end
+                    continue
+            except ValueError:
+                pass
+        pos = start
+
+
+def patch_temp_file_bytes(path: str, data: bytes, sandbox_mode: str) -> bytes:
+    if sandbox_mode == "pm":
+        target = f"http://host.microsandbox.internal:{PASEO_PORT}".encode("ascii")
+        for host in ("127.0.0.1", "localhost"):
+            data = data.replace(f"http://{host}:{PASEO_PORT}".encode("ascii"), target)
+        return data
+
+    text, base, patched = data.decode("utf-8", errors="surrogateescape"), os.path.basename(path), data
+    if base == "paseo-integration.mjs":
+        patched = strip_paseo_entries_from_js(text).encode("utf-8", errors="surrogateescape")
+    elif base == "mcp.json":
+        try:
+            parsed = json.loads(text)
+            if isinstance(parsed, dict) and isinstance(parsed.get("mcpServers"), dict):
+                parsed["mcpServers"] = filter_mcp_map(parsed["mcpServers"])
+                patched = (json.dumps(parsed, indent=2) + "\n").encode("utf-8")
+        except ValueError:
+            pass
+
+    # Fail closed if any Paseo MCP endpoint survived stripping in code mode.
+    if (
+        f":{PASEO_PORT}/mcp/".encode("ascii") in patched
+        or f"host.microsandbox.internal:{PASEO_PORT}".encode("ascii") in patched
+    ):
+        die(f"refused to mirror unstripped Paseo MCP config ({path}) into code sandbox", 1)
+    return patched
+
+
+def add_file_to_tar(tar: tarfile.TarFile, path: str, arcname: str, sandbox_mode: str) -> None:
+    if os.path.isfile(path) and not os.path.islink(path):
+        with open(path, "rb") as fh:
+            patched = patch_temp_file_bytes(path, fh.read(), sandbox_mode)
+        info = tar.gettarinfo(path, arcname=arcname)
+        info.size = len(patched)
+        tar.addfile(info, io.BytesIO(patched))
+    else:
+        tar.add(path, arcname=arcname)
+
+
+def sync_temp_paths_to_guest(port: str, paths: list[str], sandbox_mode: str) -> None:
+    if not paths:
+        return
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tar:
+        for p in paths:
+            arcname = p.lstrip("/")
+            if os.path.isdir(p):
+                tar.add(p, arcname=arcname, recursive=False)
+                for root_dir, dirs, files in os.walk(p):
+                    for d in dirs:
+                        full = os.path.join(root_dir, d)
+                        tar.add(full, arcname=full.lstrip("/"), recursive=False)
+                    for f in files:
+                        full = os.path.join(root_dir, f)
+                        add_file_to_tar(tar, full, full.lstrip("/"), sandbox_mode)
+            else:
+                parent = os.path.dirname(p)
+                if parent and parent != "/":
+                    tar.add(parent, arcname=parent.lstrip("/"), recursive=False)
+                add_file_to_tar(tar, p, arcname, sandbox_mode)
+    proc = subprocess.run(
+        base_ssh_cmd(port, tty=False) + ["--", "tar -xf - -C /"],
+        input=buf.getvalue(), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=15,
+    )
+    if proc.returncode != 0:
+        die(f"failed to mirror temp files into sandbox: {proc.stderr.decode('utf-8', errors='replace').strip()}", proc.returncode)
+
+
+def rewrite_guest_command(mode: str, cmd: str, args: list[str], sessions_dir: str) -> tuple[str, list[str]]:
+    new_cmd, new_args = cmd, list(args)
+    if cmd == "pi" or cmd.endswith("/pi") or cmd.startswith(HOST_NODE_BIN + "/pi"):
+        new_cmd = GUEST_PI_BIN
+        if mode == "agent" and sessions_dir and sessions_dir != "-":
+            has_session = any(
+                a in ("--session", "--session-dir", "--no-session") or a.startswith(("--session=", "--session-dir="))
+                for a in new_args
+            )
+            if not has_session:
+                new_args = ["--session-dir", sessions_dir] + new_args
+    return new_cmd, new_args
+
+
+def main() -> None:
+    if len(sys.argv) < 8:
+        die("usage: devbox-wrap <agent|terminal|command> <code|pm> <instance> <port> <cwd> <sessions_dir> <cmd> [args...]", 2)
+
+    mode, sandbox_mode, _instance, port, cwd, sessions_dir, cmd = sys.argv[1:8]
+    args = sys.argv[8:]
+    if mode not in ("agent", "terminal", "command") or sandbox_mode not in ("code", "pm") or not port.isdigit():
+        die(f"invalid arguments: mode={mode} sandbox_mode={sandbox_mode} port={port}", 2)
+
+    if mode == "agent":
+        sync_temp_paths_to_guest(port, collect_host_temp_paths(args), sandbox_mode)
+
+    guest_cmd, guest_args = rewrite_guest_command(mode, cmd, args, sessions_dir)
+    env_assigns = [f"{k}={os.environ[k]}" for k in SAFE_ENV_KEYS if os.environ.get(k)]
+    remote_argv = (["env", "--"] + env_assigns if env_assigns else []) + [guest_cmd] + guest_args
+    remote_shell = f"cd {shlex.quote(cwd)} && exec {' '.join(shlex.quote(t) for t in remote_argv)}"
+
+    # Quote script once so OpenSSH concatenating argv does not split `sh -lc <script>`.
+    os.execvp("ssh", base_ssh_cmd(port, tty=(mode == "terminal")) + ["--", f"sh -lc {shlex.quote(remote_shell)}"])
+
+
+if __name__ == "__main__":
+    main()

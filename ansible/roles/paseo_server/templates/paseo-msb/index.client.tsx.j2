@@ -1,0 +1,81 @@
+import {
+  type PluginClientContext,
+  type PluginWorkspaceRowBadgeItemProps,
+  useNewWorkspace,
+  useWorkspace,
+} from "@getpaseo/plugin/client";
+import { Select, WorkspaceRowBadge } from "@getpaseo/plugin/client/ui";
+
+const WORK_ROOT = {{ devbox_workspace_root | default('/home/' ~ sandbox_user_name ~ '/work') | to_json }};
+const PM_PREFIX = `${WORK_ROOT}/_pm/`;
+const WORK_PREFIX = `${WORK_ROOT}/`;
+
+type SandboxProfile = "code" | "pm";
+
+const PROFILE_OPTIONS: readonly {
+  value: SandboxProfile;
+  label: string;
+  description: string;
+}[] = [
+  {
+    value: "code",
+    label: "Code (isolated)",
+    description: "Git + Docker microVM, no Paseo control access",
+  },
+  {
+    value: "pm",
+    label: "PM (orchestrator)",
+    description: "MicroVM with Paseo MCP control & /pm-memory, no git keys",
+  },
+];
+
+function SandboxProfileField() {
+  const nw = useNewWorkspace();
+  const explicit = nw.metadata["paseo-msb.profile"];
+  const defaultProfile: SandboxProfile = nw.project?.name === "pm" ? "pm" : "code";
+  const value: SandboxProfile =
+    explicit === "pm" || explicit === "code" ? explicit : defaultProfile;
+
+  return (
+    <Select
+      title="Sandbox profile"
+      icon="Shield"
+      value={value}
+      options={PROFILE_OPTIONS}
+      onValueChange={({ value: next }) => nw.setMetadata({ "paseo-msb.profile": next })}
+    />
+  );
+}
+
+function SandboxProfileBadge({ workspaceId }: PluginWorkspaceRowBadgeItemProps) {
+  const directory = useWorkspace(workspaceId, (workspace) => workspace.directory);
+  if (!directory) {
+    return null;
+  }
+  if (directory.startsWith(PM_PREFIX)) {
+    return <WorkspaceRowBadge icon="Bot" label="PM" tone="info" accessibilityLabel="PM orchestrator microVM" />;
+  }
+  if (directory.startsWith(WORK_PREFIX)) {
+    return <WorkspaceRowBadge icon="Shield" label="MSB" tone="muted" accessibilityLabel="Isolated code microVM" />;
+  }
+  return <WorkspaceRowBadge icon="AlertTriangle" label="HOST" tone="danger" accessibilityLabel="Unisolated host workspace (blocked)" />;
+}
+
+export default function contribute(client: PluginClientContext) {
+  const disposers = [
+    client.addNewWorkspaceItem({
+      id: "sandbox-profile",
+      Component: SandboxProfileField,
+    }),
+    client.addWorkspaceRowBadgeItem({
+      id: "sandbox-profile-badge",
+      title: "Sandbox profile",
+      icon: "Shield",
+      Component: SandboxProfileBadge,
+    }),
+  ];
+
+  return () => {
+    for (const dispose of disposers) dispose();
+  };
+}

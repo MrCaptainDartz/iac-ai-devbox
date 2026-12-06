@@ -1,17 +1,7 @@
 ---
-# The sandbox account: the one that owns microsandbox, the workspaces, and the forge API tokens.
-#
-# It is a different uid from the Orca account on purpose. The orchestrator (and every agent it
-# launches — the bot, the terminals) runs as the Orca account, which can therefore reach nothing
-# that matters: not the relay's key, not the provider's key, and now not the forge tokens either.
-# The token exists for exactly one moment — building a sandbox — and only this account can read it.
-#
-# What passes between the two is one sudoers rule, one binary, and no secret: the Orca account asks
-# this account to create or destroy a workspace, and gets back a port.
+# Separate UID from paseo: owns /dev/kvm, msb, clones, and /etc/devbox/*.token.
 sandbox_user_name: devbox
-# Both accounts need to see a workspace's endpoint key (one owns it, the other dials it); nothing
-# else is shared, and the clone itself stays private to this account.
-sandbox_user_shared_group: devbox-orca
-sandbox_user_orca_name: "{{ dev_name }}"
+sandbox_user_shared_group: devbox-paseo
+sandbox_user_orchestrator_name: "{{ dev_name }}"
 sandbox_user_helper: "{{ devbox_workspace_helper | default('/usr/local/bin/devbox-workspace') }}"
 sandbox_user_linger: true

@@ -1,30 +1,28 @@
 #!/bin/bash
-# Local anomaly monitor: detection only, nothing leaves this VM.
+# Local anomaly monitor (logs to journald under tag audit-alert).
 set -u
 CONF={{ dev_audit_config_dir }}
+window="10 minutes ago"
+alert() { logger -t audit-alert "$*"; }
+
 {% if dev_egress_filter_enabled | default(true) %}
 nft list table inet dev_egress >/dev/null 2>&1 || alert "CRITICAL nft table dev_egress absent (agent zone unfiltered)"
 {% endif %}
 
-# One ss pass. Ephemeral loopback listeners of components already probed by name (the provider's
-# runner, the Orca runtime's internal bridge) are exempted on the loopback only — never in public.
-# By pid: the socket carries the process COMM, and Node names its thread "MainThread".
-ephemeral="$(pgrep -f 'orcad-server\.js|llama-server' | paste -sd'|' - || true)"
+# Exempt ephemeral loopback listeners of llama-server and Paseo Daemon only (never public listeners).
+ephemeral="$({ pgrep -u ollama -f 'llama-server' || true; {% if paseo_server_enabled | default(false) %}pgrep -u {{ paseo_server_user | default('paseo') }} -x 'Paseo Daemon' || true; {% endif %}} | sort -u | paste -sd'|' -)"
 ss -H -tlnp | while read -r _ _ _ addr _ rest; do
   [ -n "$addr" ] || continue
   port="${addr##*:}"
   host="${addr%:*}"
   case "$host" in
     127.*|"[::1]"|::1)
-      [ -n "$ephemeral" ] && [[ "$rest" =~ pid=($ephemeral) ]] && continue
+      [ -n "$ephemeral" ] && [[ "$rest" =~ pid=($ephemeral)([^0-9]|$) ]] && continue
       grep -qx "$port" "$CONF/listeners.expected" || alert "loopback listener not declared: $addr"
       ;;
     *)
-      # 22 is the host's sshd; the Orca runtime's pairing port is the one other declared public
-      # surface. It must NEVER appear on the loopback branch above: that would put the runtime
-      # within the agent's reach, and this monitor would be the only thing saying so.
       case "$port" in
-        22{% if orca_server_enabled | default(false) %} | {{ orca_server_port | default(6768) }}{% endif %}) ;;
+        22{% if paseo_server_enabled | default(false) %} | {{ paseo_server_port | default(6767) }}{% endif %}) ;;
         *) alert "public listener: $addr" ;;
       esac
       ;;

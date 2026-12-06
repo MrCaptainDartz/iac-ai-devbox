@@ -62,7 +62,6 @@
   failed_when: false
   when: dev_egress_filter_enabled | default(true)
 
-# Resolution goes to the declared resolver only: it works, and it is the one allowed name path.
 - name: Assert name resolution works through the declared resolver
   ansible.builtin.assert:
     that:
@@ -106,36 +105,26 @@
     fail_msg: "The agent zone reached the provider port: the gateway is not the only path to a model."
   when: inference_gateway_enabled | default(true)
 
-# The Orca API is NOT a door. It was one while an orchestrator ran inside a sandbox and drove it;
-# the router is now a bot on the host, and the CLI talks over unix sockets (measured 2026-11-25).
-# A port that is reachable from the zone for no reason is surface, so the audit asserts the drop.
-- name: Probe the Orca API from the agent zone (must fail)
-  ansible.builtin.shell:
-    cmd: >-
-      timeout 3 bash -c 'exec 3<>/dev/tcp/127.0.0.1/{{ orca_server_port | default(6768) }}' 2>&1
+# Code microVMs remain blocked from port 6767 by msb network rules.
+- name: Probe the Paseo Web UI / API health on loopback
+  ansible.builtin.command:
+    cmd: "curl -sS -o /dev/null -w '%{http_code}' -m 5 http://127.0.0.1:{{ paseo_server_port | default(6767) }}/"
   become_user: "{{ audit_dev_name }}"
-  register: audit_probe_orca
+  register: audit_probe_paseo
   changed_when: false
   failed_when: false
-  when:
-    - dev_egress_filter_enabled | default(true)
-    - orca_server_enabled | default(false)
+  when: paseo_server_enabled | default(false)
 
-- name: Assert the Orca API is not reachable from the agent zone
+- name: Assert Paseo answers on its loopback port
   ansible.builtin.assert:
     that:
-      - audit_probe_orca.rc | default(0) != 0
+      - audit_probe_paseo.stdout | default('') in ['200', '302', '401']
     fail_msg: >-
-      The agent zone opened 127.0.0.1:{{ orca_server_port | default(6768) }}: the API is a listener for
-      paired clients, not a door. Something re-declared it (dev_egress_loopback_extra_ports).
-  when:
-    - dev_egress_filter_enabled | default(true)
-    - orca_server_enabled | default(false)
+      Paseo did not answer on http://127.0.0.1:{{ paseo_server_port | default(6767) }}/
+      (status={{ audit_probe_paseo.stdout | default('?') }}).
+  when: paseo_server_enabled | default(false)
 
-# LFS is served as git-lfs specifies it: three words in, one JSON out. The answer names a repository
-# that need not exist — the relay builds the href itself and never contacts the forge — so the shape
-# is testable without a session and without a token. What must hold: https href, Basic header whose
-# decoded form is the placeholder, and an expiry.
+# Relay builds LFS JSON locally without contacting the forge, so a dummy repo verifies placeholder substitution.
 - name: Ask the relay for an LFS endpoint
   ansible.builtin.command:
     cmd: >-
@@ -187,12 +176,7 @@
       {% endif %}
   when: inference_gateway_enabled | default(true)
 
-# A workspace's SSH endpoint comes from the helper, not from a declaration: the port is picked from
-# the declared range at create time. Read the live list, then probe what it says — two steps, because
-# nesting a template inside a templated `cmd` is how a probe silently stops probing.
-# The helper reads the workspaces' meta.json, which live in the sandbox account's home: listing them
-# as the agent account returns nothing, and an empty list makes every later probe pass vacuously
-# (measured: the toolchain check "passed" with a tool removed).
+# Run as the sandbox user so meta.json is readable and later loops cannot pass vacuously.
 - name: List the live workspaces
   ansible.builtin.command:
     cmd: "{{ audit_workspace_helper }} ls --json"
@@ -214,11 +198,7 @@
       probe below would pass on an empty list.
   when: devbox_msb_enabled | default(false)
 
-# Each live workspace must be dialable: that is the promise the recipe made to Orca. A workspace
-# listed without a listening endpoint is a broken promise, not a cosmetic drift.
-# The image proves itself at build time; this proves the *service*: the same script, run inside each
-# live sandbox, where the mounts, the PATH and the secrets are the real ones. A tool that answered
-# during the build and does not answer here is a difference the build cannot see.
+# Verify the baked toolchain inside each live microVM with its real mounts and env.
 - name: Run the toolchain's self-check inside every live workspace
   ansible.builtin.command:
     cmd: >-
@@ -247,11 +227,10 @@
       | map(attribute='stderr') | list | join(' | ') | truncate(400) }}
   when: devbox_msb_enabled | default(false)
 
-# The endpoints face the LAN now (that is where Orca dials from), so the probe leaves the agent zone:
-# from inside it, reaching a workspace would be a hole, not a health check.
-- name: Probe each live workspace endpoint from the host
+- name: Probe each live workspace endpoint on loopback from the Paseo account
   ansible.builtin.shell:
-    cmd: "timeout 3 bash -c 'exec 3<>/dev/tcp/{{ devbox_workspace_public_host | default('devbox.local') }}/{{ item.port }}' 2>&1"
+    cmd: "timeout 3 bash -c 'exec 3<>/dev/tcp/127.0.0.1/{{ item.port }}' 2>&1"
+  become_user: "{{ audit_dev_name }}"
   register: audit_probe_workspace
   changed_when: false
   failed_when: false
@@ -262,14 +241,13 @@
     - dev_egress_filter_enabled | default(true)
     - devbox_msb_enabled | default(false)
 
-- name: Assert every live workspace endpoint answers
+- name: Assert every live workspace endpoint answers on loopback
   ansible.builtin.assert:
     that:
       - audit_probe_workspace.results | default([]) | selectattr('rc', 'ne', 0) | list | length == 0
     fail_msg: >-
-      Unreachable workspace endpoint(s): {{ audit_probe_workspace.results | default([])
-      | selectattr('rc', 'ne', 0) | map(attribute='item.instance') | list }}. The recipe would hand
-      Orca a port nothing listens on — or the range is not a door of the agent zone.
+      Unreachable loopback workspace endpoint(s): {{ audit_probe_workspace.results | default([])
+      | selectattr('rc', 'ne', 0) | map(attribute='item.instance') | list }}.
   when:
     - dev_egress_filter_enabled | default(true)
     - devbox_msb_enabled | default(false)
@@ -339,14 +317,14 @@
       | map(attribute='item') | map('regex_replace', '^', '127.0.0.1:') | list }}: the alias table is bypassable.
   when: ollama_enabled | default(true)
 
-# Two components open an EPHEMERAL loopback port of their own: the provider's runner (one per loaded
-# model) and the Orca runtime's internal bridge (measured: 127.0.0.1:40133 beside 6768). Their socket
-# carries the process COMM, not the executable name — Node names its thread "MainThread" — so the
-# exclusion is by pid, which `ss` resolves from the socket inode. Neither is a declared door: the
-# filter blocks both, and each is probed by name where it matters.
+# Exempt ollama llama-server and Paseo Daemon ephemeral loopback listeners by right-anchored PID.
 - name: Find the components that open an ephemeral loopback port
   ansible.builtin.shell:
-    cmd: 'set -o pipefail && pgrep -f "orcad-server\.js|llama-server" | paste -sd"|" - || true'
+    cmd: >-
+      set -o pipefail &&
+      { pgrep -u ollama -f "llama-server" || true;
+        {% if paseo_server_enabled | default(false) %}pgrep -u {{ paseo_server_user | default('paseo') }} -x "Paseo Daemon" || true;{% endif %}
+      } | sort -u | paste -sd"|" -
     executable: /bin/bash
   register: audit_ephemeral_pids
   changed_when: false
@@ -355,20 +333,15 @@
   ansible.builtin.shell:
     cmd: >-
       set -o pipefail
-      && ss -H -tlnp | grep -Ev "pid=({{ audit_ephemeral_pids.stdout | default('') }})"
+      && ss -H -tlnp
+      {% if (audit_ephemeral_pids.stdout | default('')) | length > 0 %}
+      | grep -Ev "pid=({{ audit_ephemeral_pids.stdout }})([^0-9]|$)"
+      {% endif %}
       | awk '$4 ~ /^127\./ || $4 ~ /^\[::1\]:/ {n=split($4,a,":"); print a[n]}'
-      # The exclusion above is by pid, and the runtime's own pid carries both its ephemeral bridge
-      # and the port the proxy talks to: the declared one is added back explicitly.
-      && true
+      | sort -u
     executable: /bin/bash
   register: audit_loopback_ports
   changed_when: false
-
-- name: Add the declared runtime port the pid exclusion would hide
-  ansible.builtin.set_fact:
-    audit_loopback_ports:
-      stdout_lines: "{{ (audit_loopback_ports.stdout_lines + [orca_server_local_port | default('6769') | string]) | unique }}"
-  when: orca_server_enabled | default(false)
 
 - name: Inventory the public listeners
   ansible.builtin.shell:
@@ -379,9 +352,7 @@
 - name: Assert listeners match the declared surface
   ansible.builtin.assert:
     that:
-      # `difference`, not equality: the declared surface names a possible port range (one per live
-      # workspace), so an idle host must not be reported as a deviation. What matters is that nothing
-      # listens that was not declared.
+      # Difference check allows idle hosts while failing on any undeclared listener.
       - audit_public_ports.stdout_lines | difference(audit_public_expected_ports) | length == 0
       - audit_loopback_ports.stdout_lines | difference(audit_expected_ports) | length == 0
     fail_msg: >-
@@ -461,31 +432,26 @@
       - audit_units_state.stdout_lines | length == 0
     fail_msg: "Unit hardening gaps: {{ audit_units_state.stdout_lines }}."
 
-# The ADE runtime is the one unit that CANNOT carry NoNewPrivileges: its agents run rootless Podman,
-# whose subuid mapping goes through the setuid newuidmap. The derogation is asserted here so it is a
-# decision of record, not a silent hole in the check above.
-- name: Read the Orca runtime's hardening
+# Paseo omits NoNewPrivileges to run whitelisted sudo devbox-workspace (without exec).
+- name: Read the Paseo runtime's hardening
   ansible.builtin.command:
     cmd: >-
-      systemctl show {{ orca_server_service_name | default('orca-server') }}
+      systemctl show {{ paseo_server_service_name | default('paseo-server') }}
       -p NoNewPrivileges -p ProtectSystem -p LogRateLimitIntervalUSec
-  register: audit_orca_hardening
+  register: audit_paseo_hardening
   changed_when: false
   failed_when: false
-  when: orca_server_enabled | default(false)
+  when: paseo_server_enabled | default(false)
 
-- name: Assert the Orca runtime is hardened, with the one documented derogation
+- name: Assert the Paseo runtime is hardened, with the one documented derogation
   ansible.builtin.assert:
     that:
-      - "'ProtectSystem=strict' in audit_orca_hardening.stdout"
-      - "'LogRateLimitIntervalUSec=0' in audit_orca_hardening.stdout"
-      - "'NoNewPrivileges=no' in audit_orca_hardening.stdout"
+      - "'ProtectSystem=strict' in audit_paseo_hardening.stdout"
+      - "'LogRateLimitIntervalUSec=0' in audit_paseo_hardening.stdout"
+      - "'NoNewPrivileges=no' in audit_paseo_hardening.stdout"
     fail_msg: >-
-      The Orca runtime's unit is off its declared shape: {{ audit_orca_hardening.stdout }}. It must keep
-      a read-only system and unlimited audit lines, and it must NOT gain NoNewPrivileges while the
-      agents it launches run rootless Podman (setuid newuidmap) — if that changed, the unit template
-      and this assertion move together.
-  when: orca_server_enabled | default(false)
+      The Paseo runtime's unit is off its declared shape: {{ audit_paseo_hardening.stdout }}.
+  when: paseo_server_enabled | default(false)
 
 - name: Read the loaded audit rules
   ansible.builtin.command:
@@ -579,46 +545,82 @@
     msg: "{{ audit_alerts.stdout_lines | default([]) | length | ternary(audit_alerts.stdout_lines, 'no alert in the last 24 hours') }}"
   when: audit_dev_audit_enabled | bool
 
-# The Orca account drives the helper through a sudo rule that names subcommands. `exec` is the one
-# that would run as the account holding the forge token, so it has to be refused — otherwise "Orca
-# cannot read the token" is a sentence, not a property.
-- name: Ask the Orca account to reach a token through the helper
+- name: Ask the Paseo account to reach a token through the helper
   ansible.builtin.command:
     cmd: >-
       sudo -n -u {{ sandbox_user_name }} {{ audit_workspace_helper }}
       exec audit-probe -- cat /etc/devbox/{{ audit_relay_forge | default('forgejo') }}.token
   become: true
-  become_user: "{{ sandbox_user_orca_name | default('orca') }}"
+  become_user: "{{ audit_dev_name }}"
   register: audit_exec_denied
   changed_when: false
   failed_when: false
-  when: orca_server_enabled | default(false)
+  when: paseo_server_enabled | default(false)
 
-- name: Assert the helper refuses exec to the Orca account
+- name: Assert the helper refuses exec to the Paseo account
   ansible.builtin.assert:
     that: audit_exec_denied.rc != 0
     fail_msg: >-
-      `exec` is reachable from the Orca account: the forge token is one command away
+      `exec` is reachable from the Paseo account: the forge token is one command away
       (rc={{ audit_exec_denied.rc }}).
-  when: orca_server_enabled | default(false)
+  when: paseo_server_enabled | default(false)
 
-# What the app will validate, validated here: the certificate the Mac imports, on the name the app
-# dials. A self-signed endpoint that fails this probe fails silently in the app instead.
-- name: Probe the Orca endpoint with its own certificate
+- name: Verify the Paseo service is active and the paseo-msb plugin is installed
   ansible.builtin.command:
-    cmd: >-
-      curl -s -o /dev/null -w '%{http_code}' --max-time 10
-      --cacert {{ orca_tls_dir | default('/etc/devbox/tls') }}/{{ orca_server_pairing_name | default('devbox.local') }}.crt
-      https://{{ orca_server_pairing_name | default('devbox.local') }}:{{ orca_server_port | default(6768) }}/
-  register: audit_endpoint
+    cmd: "systemctl is-active {{ paseo_server_service_name | default('paseo-server') }}"
+  register: audit_paseo_active
   changed_when: false
   failed_when: false
-  when: orca_server_enabled | default(false)
+  when: paseo_server_enabled | default(false)
 
-- name: Assert the endpoint serves TLS the app can validate
+- name: Assert Paseo server is active
   ansible.builtin.assert:
-    that: audit_endpoint.stdout in ['200', '301', '400', '404', '426']
-    fail_msg: >-
-      The endpoint answered '{{ audit_endpoint.stdout }}' to a request signed against its own
-      certificate: the app would fail the same way, with no visible reason.
-  when: orca_server_enabled | default(false)
+    that:
+      - audit_paseo_active.stdout | trim == 'active'
+    fail_msg: "Paseo server is not active (state={{ audit_paseo_active.stdout | default('?') }})."
+  when: paseo_server_enabled | default(false)
+
+- name: Assert Paseo UFW port is not open to Anywhere
+  ansible.builtin.assert:
+    that:
+      - audit_ufw.stdout is not search('^' ~ (paseo_server_port | default(6767) | string) ~ '/tcp\\s+ALLOW\\s+Anywhere', multiline=True)
+    fail_msg: "UFW exposes Paseo port {{ paseo_server_port | default(6767) }}/tcp to Anywhere instead of a scoped CIDR."
+  when: paseo_server_enabled | default(false)
+
+- name: Check sandbox home permissions are traverse-only (0710)
+  ansible.builtin.command:
+    cmd: "stat -c %a /home/{{ audit_sandbox_user }}"
+  register: audit_sandbox_home_mode
+  changed_when: false
+  when: devbox_msb_enabled | default(false)
+
+- name: Assert sandbox home cannot be listed by the shared group
+  ansible.builtin.assert:
+    that:
+      - audit_sandbox_home_mode.stdout | trim == '710'
+    fail_msg: "/home/{{ audit_sandbox_user }} mode is {{ audit_sandbox_home_mode.stdout | default('?') }}, expected 710."
+  when: devbox_msb_enabled | default(false)
+
+- name: Verify devbox-workspace refuses arbitrary --allow flags from the Paseo account
+  ansible.builtin.command:
+    cmd: >-
+      sudo -n -u {{ audit_sandbox_user }} {{ audit_workspace_helper }}
+      create --forge public --url https://github.com/octocat/Hello-World.git
+      --instance audit-allow-probe --allow host
+  become: true
+  become_user: "{{ audit_dev_name }}"
+  register: audit_allow_denied
+  changed_when: false
+  failed_when: false
+  when:
+    - paseo_server_enabled | default(false)
+    - devbox_msb_enabled | default(false)
+
+- name: Assert devbox-workspace refuses --allow
+  ansible.builtin.assert:
+    that:
+      - audit_allow_denied.rc != 0
+    fail_msg: "devbox-workspace accepted --allow host from {{ audit_dev_name }} (rc={{ audit_allow_denied.rc }})."
+  when:
+    - paseo_server_enabled | default(false)
+    - devbox_msb_enabled | default(false)

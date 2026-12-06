@@ -1,26 +1,11 @@
-# The sandbox image: everything a task needs to work, and nothing it does not.
-#
-# One file, four layers. The steps are ordered so that what changes rarely is early: the base
-# system, then the harness, then the verification toolchain, then the configuration. A version bump
-# rebuilds its layer and the ones below it, and nothing above — that is the whole reason buildah
-# was chosen over a from-scratch rootfs.
-#
-# Built on the Devbox by `tools/image-build.sh` (buildah, `--network host`), exported as an OCI
-# archive, then loaded into `msb` and pinned by digest. A laptop with Docker builds the same file.
-#
-# Why an image at all, rather than agents installing what they need: the verification a task goes
-# through runs *inside* this image. Two verdicts are only comparable if both tasks saw the same
-# tools, so the toolchain is pinned here — and recorded in the workspace's meta.json (digest
-# included) when the sandbox is created.
+# Sandbox OCI image ordered by change frequency (base, harness, toolchain, config).
 
 ARG BASE=debian:bookworm-slim
 FROM ${BASE}
 
 ENV DEBIAN_FRONTEND=noninteractive
 
-# --- 1. the base system ------------------------------------------------------------------------
-# docker.io comes from Debian: no third-party repository, no pinning dance, and the daemon's
-# storage is a private disk that msb creates per workspace (`--mount-owned`), not a host path.
+# Base system and Docker daemon (per-workspace storage via msb --mount-owned).
 RUN apt-get update -qq \
  && apt-get install -y -qq --no-install-recommends \
       bash ca-certificates coreutils curl file git git-lfs gnupg jq less \
@@ -33,12 +18,9 @@ RUN apt-get update -qq \
  && mkdir -p /root/.ssh /workspace \
  && chmod 700 /root/.ssh
 
-# --- 2. the harness ----------------------------------------------------------------------------
-# Node is a release tarball (Debian's is too old for Pi), Pi and ast-grep come from npm, where the
-# registry carries the integrity hash. ast-grep publishes no checksum file of its own, which is why
-# it is installed this way rather than as a release asset.
+# Node tarball (checksum-verified) plus Pi and ast-grep via npm.
 ARG NODE_VERSION=22.23.5
-ARG PI_VERSION=latest
+ARG PI_VERSION=1.8.0
 ARG ASTGREP_VERSION=0.51.2
 RUN node_archive="node-v${NODE_VERSION}-linux-x64.tar.xz" \
  && mkdir -p /tmp/node \
@@ -55,9 +37,7 @@ RUN node_archive="node-v${NODE_VERSION}-linux-x64.tar.xz" \
  && npm install --global --no-audit --no-fund "@ast-grep/cli@${ASTGREP_VERSION}" \
  && npm cache clean --force
 
-# --- 3. the verification toolchain -------------------------------------------------------------
-# Every release asset is checked against the sum its publisher ships. A tool that ships none does
-# not enter the image (ast-grep is the exception above, verified by npm).
+# Checksum-verified verification toolchain.
 ARG TOFU_VERSION=1.13.9
 ARG TOFU_SHA=b34b327cc1ef07178207b6f2cd1f5276537d3e5b7be316500f6dac50d4c0a857
 ARG TFLINT_VERSION=0.66.0
@@ -87,33 +67,19 @@ RUN set -eu; cd /tmp; \
  && ln -sf /opt/ansible-lint/bin/ansible-lint /usr/local/bin/ansible-lint \
  && ln -sf /opt/ansible-lint/bin/ansible-playbook /usr/local/bin/ansible-playbook
 
-# Pi packages, installed here rather than at each sandbox start: a task should not wait on npm, and
-# the image should not depend on the registry being reachable when an agent boots. The list is the
-# `packages` array of settings.json — one source, the file that is copied right after.
-#
-# NOT `@juicesharp/rpiv-ask-user-question` here: it asks a question and waits for an answer. Nobody
-# answers a sandboxed agent — the bot that started it never will — so in the default profile it would
-# block work rather than help it. It lives in the `interactive` profile, which the helper overlays
-# when an operator asks for it (`create --profile interactive`).
+# Pre-install default non-interactive Pi packages from settings.json.
 COPY settings.json /tmp/settings.json
 RUN set -eu; jq -r '.packages[]' /tmp/settings.json | while read -r pkg; do pi install "$pkg"; done
 
-# --- 4. configuration, then the effect check ---------------------------------------------------
-# Pi talks to the host's gateway, never to a provider: the alias table decides the model, and its
-# key is a placeholder the gateway ignores. `host.microsandbox.internal` is the guest's name for the
-# host, and the sandbox's network policy allows exactly that port.
+# Pi targets host.microsandbox.internal (host inference gateway); verify-tools checks the image.
 COPY models.json /root/.pi/agent/models.json
 COPY devbox-warmup.sh /usr/local/bin/devbox-warmup
 COPY verify-tools.sh /usr/local/bin/verify-tools
-# The settings are a file, not a jq filter spread over lines: a single `"` broken across a line
-# continuation ends the instruction, and the build fails on an unterminated quote (measured). The
-# same file is what the helper merges a profile into, so there is one description of the defaults.
 RUN chmod 0600 /root/.pi/agent/models.json \
  && chmod 0755 /usr/local/bin/devbox-warmup /usr/local/bin/verify-tools \
  && install -m 0600 /tmp/settings.json /root/.pi/agent/settings.json \
  && rm -f /tmp/settings.json \
  && verify-tools
 
-# Where Orca opens the workspace. The clone is mounted at the same absolute path it has on the host.
 WORKDIR /workspace
 CMD ["/bin/bash"]

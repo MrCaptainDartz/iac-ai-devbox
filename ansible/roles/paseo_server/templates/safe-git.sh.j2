@@ -1,0 +1,117 @@
+#!/usr/bin/env python3
+# Relays git calls on WORK_ROOT clones inside their microVM; neutralizes hooks on host repos.
+import json
+import os
+import shlex
+import sys
+
+WORK_ROOT = os.path.realpath({{ devbox_workspace_root | default("/home/" ~ sandbox_user_name ~ "/work") | to_json }})
+STATE_FILE = {{ (paseo_server_user_home ~ "/.paseo/msb-workspaces.json") | to_json }}
+ENDPOINT_KEY = {{ paseo_server_endpoint_key | to_json }}
+SSH_HOST = {{ devbox_workspace_ssh_host | default("127.0.0.1") | to_json }}
+REAL_GIT = "/usr/bin/git"
+GLOBAL_VALUE_OPTS = {"-c", "--config-env", "--exec-path", "--namespace", "--super-prefix", "--list-cmds"}
+
+
+def abs_real(p: str) -> str:
+    try:
+        return os.path.realpath(p)
+    except OSError:
+        return os.path.abspath(p)
+
+
+def is_inside(child: str, parent: str) -> bool:
+    c, p = abs_real(child), abs_real(parent)
+    return c == p or c.startswith(p + os.sep)
+
+
+def parse_global_git_opts(args: list[str]) -> tuple[list[str], list[str]]:
+    # Scan only global options before the subcommand so subcommand flags (e.g. `git diff -C`) are ignored.
+    paths, norm, i = [], list(args), 0
+    while i < len(norm):
+        a = norm[i]
+        if a == "--" or not a.startswith("-"):
+            break
+        if a in ("-C", "--git-dir", "--work-tree") and i + 1 < len(norm):
+            rp = abs_real(norm[i + 1])
+            paths.append(rp)
+            norm[i + 1] = rp
+            i += 2
+            continue
+        if a.startswith("-C") and len(a) > 2:
+            rp = abs_real(a[2:])
+            paths.append(rp)
+            norm[i] = f"-C{rp}"
+            i += 1
+            continue
+        for prefix in ("--git-dir=", "--work-tree="):
+            if a.startswith(prefix):
+                rp = abs_real(a[len(prefix) :])
+                paths.append(rp)
+                norm[i] = f"{prefix}{rp}"
+                break
+        else:
+            if a in GLOBAL_VALUE_OPTS and i + 1 < len(norm):
+                i += 2
+                continue
+        i += 1
+    return paths, norm
+
+
+def find_sandbox(target: str) -> dict | None:
+    try:
+        with open(STATE_FILE, "r", encoding="utf-8") as fh:
+            state = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(state, dict):
+        return None
+    return next((r for r in state.values() if r.get("projectRoot") and is_inside(target, r["projectRoot"])), None)
+
+
+def main() -> None:
+    args = sys.argv[1:]
+    opt_paths, norm_args = parse_global_git_opts(args)
+    env_git_dir, env_work_tree = os.environ.get("GIT_DIR"), os.environ.get("GIT_WORK_TREE")
+
+    candidates = list(opt_paths) + [abs_real(v) for v in (env_git_dir, env_work_tree) if v]
+    try:
+        candidates.append(abs_real(os.getcwd()))
+    except OSError:
+        pass
+
+    work_target = next((d for d in candidates if is_inside(d, WORK_ROOT)), None)
+    if work_target is not None:
+        rec = find_sandbox(work_target)
+        if not rec or not rec.get("port"):
+            sys.stderr.write(f"fatal: no active microVM sandbox found for {work_target}\n")
+            sys.exit(128)
+        try:
+            cwd = abs_real(os.getcwd())
+            if not is_inside(cwd, rec["projectRoot"]):
+                cwd = rec["projectRoot"]
+        except OSError:
+            cwd = rec["projectRoot"]
+
+        env_assigns = [f"{k}={abs_real(v)}" for k, v in (("GIT_DIR", env_git_dir), ("GIT_WORK_TREE", env_work_tree)) if v]
+        remote_argv = (["env", "--"] + env_assigns if env_assigns else []) + ["git"] + norm_args
+        remote_cmd = f"cd {shlex.quote(cwd)} && exec {' '.join(shlex.quote(t) for t in remote_argv)}"
+        os.execvp("ssh", [
+            "ssh", "-T", "-q", "-F", "/dev/null", "-a", "-x", "-i", ENDPOINT_KEY,
+            "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes", "-o", "ClearAllForwardings=yes",
+            "-o", "ConnectTimeout=10", "-o", "StrictHostKeyChecking=no",
+            "-o", "UserKnownHostsFile=/dev/null", "-o", "LogLevel=ERROR",
+            "-p", str(rec["port"]), f"root@{SSH_HOST}", "--", remote_cmd,
+        ])
+
+    safe_flags = [
+        "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
+        "-c", "core.sshCommand=/bin/false", "-c", "credential.helper=",
+        "-c", "gpg.program=/bin/false", "-c", "gpg.ssh.program=/bin/false",
+        "-c", "log.showSignature=false", "-c", "core.pager=cat",
+    ]
+    os.execv(REAL_GIT, [REAL_GIT] + safe_flags + args)
+
+
+if __name__ == "__main__":
+    main()

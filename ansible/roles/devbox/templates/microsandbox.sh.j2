@@ -1,5 +1,4 @@
-# microsandbox runtime (Ansible Managed) — the launcher needs its kernel library, and every unit
-# that runs `msb` sets both variables itself (a unit inherits nothing from this file).
+# microsandbox runtime PATH and libkrunfw path for interactive shells (Ansible Managed).
 export MSB_PATH={{ devbox_msb_binary }}
 export MSB_LIBKRUNFW_PATH={{ devbox_msb_libkrunfw }}
 case ":$PATH:" in *":{{ devbox_msb_binary | dirname }}:"*) ;; *) export PATH="{{ devbox_msb_binary | dirname }}:$PATH" ;; esac

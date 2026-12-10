@@ -1,6 +1,5 @@
 ---
-# The image every workspace boots. Its recipe lives in `image/workspace/`; this role copies it here,
-# and a script decides whether anything needs rebuilding.
+# Builds and loads the workspace OCI image from image/workspace/ when inputs change.
 - name: Install the image builder
   ansible.builtin.apt:
     name: buildah
@@ -33,8 +32,7 @@
     group: root
     mode: '0755'
 
-# The script owns the rule: it hashes the recipe and compares it with the manifest of what it built
-# last time. A version bump in the Dockerfile is a different hash, and so is a changed file.
+# Hashes the recipe and rebuilds only when inputs differ from manifest.json.
 - name: Build the image if its recipe changed
   ansible.builtin.command:
     cmd: >-
@@ -45,8 +43,7 @@
   register: workspace_image_build
   changed_when: "'building ' in workspace_image_build.stderr | default('')"
 
-# The manifest lives on the VM: a `lookup(..., 'file')` would read the controller's disk and always
-# answer "no manifest" (measured). Read it where it is.
+# Read the remote manifest from the VM via slurp.
 - name: Read the image manifest
   ansible.builtin.slurp:
     src: "{{ workspace_image_state_dir }}/manifest.json"

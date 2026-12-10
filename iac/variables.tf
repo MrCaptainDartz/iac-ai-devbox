@@ -1,6 +1,4 @@
-# ============================================================
-# Provider / API Proxmox
-# ============================================================
+# Proxmox API
 
 variable "proxmox_api_url" {
   type        = string
@@ -25,9 +23,7 @@ variable "proxmox_insecure" {
   default     = true
 }
 
-# ============================================================
-# Image Cloud-Init
-# ============================================================
+# Cloud-Init image
 
 variable "ubuntu_cloud_image_url" {
   type        = string
@@ -59,9 +55,7 @@ variable "snippet_datastore_id" {
   default     = null
 }
 
-# ============================================================
-# VMs — Configuration
-# ============================================================
+# VM configuration
 
 variable "vm_config" {
   type = map(object({
@@ -109,9 +103,7 @@ variable "vm_config" {
   description = "Map of VM configurations: key = VM name, value = VM settings (node, resources, disk options, network interfaces, PCI devices). No default: the target topology is deployment-specific and belongs in terraform.tfvars."
 }
 
-# ============================================================
-# VM — Cloud-Init / Access
-# ============================================================
+# VM Cloud-Init & access
 
 variable "vm_user" {
   type        = string

@@ -30,8 +30,7 @@
     that:
       - audit_probe_internet.rc | default(1) == 0
     fail_msg: >-
-      The agent zone cannot reach a public address. Since the L7 proxy is gone, that is a broken
-      egress path — the Devbox cannot install a package or pull an image.
+      The agent zone cannot reach a public HTTPS address: outbound egress is broken.
   when: dev_egress_filter_enabled | default(true)
 
 - name: Probe an internal address from the agent zone

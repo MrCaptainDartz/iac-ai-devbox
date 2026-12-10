@@ -1,5 +1,4 @@
 ---
-# tasks file for ollama
 - name: Check if Ollama is already installed
   ansible.builtin.stat:
     path: /usr/local/bin/ollama
@@ -125,7 +124,7 @@
   loop: "{{ ollama_models | default([]) }}"
   register: ollama_pull_status
   changed_when: false
-  # Note: `changed_when: false` to keep playbook clean, as Ollama will just verify layers if already pulled
+  # Ollama verifies existing layers without mutating state when already pulled.
 
 - name: Ollama successfully installed!
   ansible.builtin.debug:

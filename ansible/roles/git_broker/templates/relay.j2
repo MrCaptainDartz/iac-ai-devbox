@@ -1,13 +1,5 @@
 #!/bin/bash
-# Git broker relay (Ansible Managed).
-#
-# Every authorised key carries a `command=` option that names the forge and the ONE repository that
-# key may reach; sshd runs that command as this account and hands it the client's own request in
-# SSH_ORIGINAL_COMMAND. So this script never interprets what the client asked for: it checks that the
-# request targets the repository of the line, rebuilds it, and re-originates it with the forge's key.
-#
-# A key without those options reaches the refusal below, never a shell — the account's shell is this
-# script, so there is nothing else it could do.
+# Forced-command SSH Git relay: enforces repo/verb scope, answers LFS with a placeholder, and proxies upstream.
 
 self="$0"
 raw="${2:-}"
@@ -21,8 +13,7 @@ refuse() {
 forge=""
 repo=""
 
-# sshd runs `<this script> -c '<forced command>'`: the forced command is word-split here, and it is
-# the only place the parameters enter. No globbing: an argument that arrived as a glob stays text.
+# Parse `<this script> -c '<forced command>'` from sshd with globbing disabled.
 if [ "${1:-}" = "-c" ] && [ "${raw%% *}" = "$self" ]; then
   set -f
   set -- $raw
@@ -53,15 +44,12 @@ case "$verb" in
   *) refuse "verb $verb" ;;
 esac
 
-# git sends the ssh:// path with a leading slash and the scp form without, the suffix is optional;
-# both sides are reduced the same way, then compared. No match, no session.
+# Normalize leading slash and optional .git suffix before comparing repos.
 canonical() { local p="${1#\'}"; p="${p%\'}"; p="${p#/}"; printf '%s' "${p%.git}"; }
 [ "$(canonical "$path")" = "$(canonical "$repo")" ] \
   || refuse "repository ${path:0:80} is not the one this key reaches"
 
-# LFS over SSH, exactly as git-lfs specifies it: the client asks where its objects live, the answer
-# is an address plus a header. The header holds the placeholder, so the broker hands out nothing it
-# could leak; the sandbox substitutes the real token towards that host, and only that host.
+# Return LFS HTTPS endpoint with a placeholder token substituted by msb outside the guest.
 if [ "$verb" = "git-lfs-authenticate" ]; then
   case "${3:-}" in
     download|upload) ;;

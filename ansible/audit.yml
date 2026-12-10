@@ -3,8 +3,7 @@
   hosts: all
   become: true
   gather_facts: false
-  # The audit probes what the play installed. The agent toolchain is no longer part of it: it lives in
-  # the sandbox image and is verified there (build time, then `msb exec verify-tools` per workspace).
+  # Probes host hardening, egress isolation, and live microVM workspaces.
   vars_files:
     - roles/dev_egress/defaults/main.yml
   roles:

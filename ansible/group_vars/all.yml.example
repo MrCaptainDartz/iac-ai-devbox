@@ -30,7 +30,7 @@ devbox_git_user_email: "devbox-agent@local"
 # devbox_internal_ca_src: ""
 # Nightly rebuild of devbox/workspace:1 to pull latest Pi & extensions:
 # workspace_image_refresh_enabled: true
-# workspace_image_refresh_schedule: "*-*-* 04:00:00"
+# workspace_image_refresh_calendar: "*-*-* 04:00:00"
 devbox_workspace_ssh_host: "127.0.0.1"
 devbox_workspace_ssh_port_base: 2300
 devbox_workspace_ssh_port_span: 100

@@ -1,5 +1,4 @@
 ---
-# tasks file for dev_user
 
 - name: Validate dev_user_name format
   ansible.builtin.assert:

@@ -21,7 +21,7 @@ resource "proxmox_virtual_environment_file" "vendor_config" {
   content_type = "snippets"
   datastore_id = coalesce(var.snippet_datastore_id, var.image_datastore_id)
   node_name    = each.key
-  # A state lost or copied from another repository must not block on a snippet it can regenerate.
+  # Always overwrite so a fresh state can regenerate the snippet cleanly.
   overwrite = true
 
   source_raw {
@@ -153,8 +153,7 @@ resource "proxmox_virtual_environment_vm" "ubuntu_vm" {
     type = each.value.vga_type
   }
 
-  # Virtio-RNG device (hardware entropy source for the guest kernel).
-  # Set rng_source = null in vm_config to disable the device.
+  # Virtio-RNG hardware entropy device (set rng_source = null in vm_config to disable).
   dynamic "rng" {
     for_each = each.value.rng_source != null ? [each.value.rng_source] : []
     content {

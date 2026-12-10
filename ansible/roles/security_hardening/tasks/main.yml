@@ -1,5 +1,4 @@
 ---
-# tasks file for security_hardening
 
 - name: Deploy SSH security hardening configuration
   ansible.builtin.template:

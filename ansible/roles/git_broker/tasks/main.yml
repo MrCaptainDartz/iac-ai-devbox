@@ -1,7 +1,6 @@
 ---
-# Git proposals from the sandboxes: the deployment key stays in the trust zone, one session at a time.
+# Deploys the loopback SSH Git relay holding forge machine-account keys in its own account.
 
-# sshd hands the command to this account's shell, which IS the relay: one power, nothing else.
 - name: Assert the broker account is a trust zone account of its own
   ansible.builtin.assert:
     that:
@@ -126,8 +125,7 @@
     mode: '0700'
   when: git_broker_enabled | default(false)
 
-# ssh refuses a key any other identity can read, so these belong to the account that reads them.
-# One per forge and per account: what it may reach is the forge's business, not this file's.
+# Owned by git_broker_user (0600) so ssh accepts the private keys.
 - name: Deploy each forge's account key
   ansible.builtin.copy:
     src: "{{ item.key_src }}"
@@ -172,8 +170,7 @@
     mode: '0750'
   when: git_broker_enabled | default(false)
 
-# The helper and the health probe need more than the names: where each forge is, and the relay's own
-# host key, so the host can clone through it without trusting anything it did not pin.
+# Forge coordinates and pinned relay host key used by devbox-workspace.
 - name: Declare the forges for the workspace helper
   ansible.builtin.copy:
     content: "{% for forge in git_broker_forges %}{{ forge.name }} {{ forge.host }} {{ forge.port | default(22) }} {{ forge.ssh_user | default('git') }}\n{% endfor %}"
@@ -200,8 +197,7 @@
     mode: '0640'
   when: git_broker_enabled | default(false)
 
-# The only writer of the account's authorised keys: it lives in another home, so a sandbox cannot
-# touch it, and it takes exactly the association a workspace needs — instance, forge, repository.
+# Root helper that manages single-repo session entries in git-broker's authorized_keys.
 - name: Deploy the relay key helper
   ansible.builtin.template:
     src: devbox-relay-key.j2
@@ -276,8 +272,7 @@
       a privilege separation directory it cannot reach.
   when: git_broker_enabled | default(false)
 
-# The refusal is the property, and it is the only one testable without a session key: a connection
-# that carries no forced command must not reach a shell. Two shapes, both refused.
+# Verify connections without a valid forced command or matching repo are refused.
 - name: Check that the relay refuses a bare session
   ansible.builtin.command:
     cmd: "{{ git_broker_relay }} -c 'id'"

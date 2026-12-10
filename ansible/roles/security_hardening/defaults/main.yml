@@ -1,5 +1,4 @@
 ---
-# defaults file for security_hardening
 security_hardening_dev_name: "{{ dev_name }}"
 security_hardening_admin_user: "{{ ansible_user }}"
 security_hardening_ssh_allowed_users:

@@ -1,5 +1,4 @@
-# Inference gateway config (Ansible Managed)
-# The agent never names a provider model: it names a role alias, translated here.
+# LiteLLM inference gateway config mapping role aliases to upstream models (Ansible Managed).
 
 model_list:
 {% for model in inference_gateway_models %}
@@ -18,11 +17,7 @@ model_list:
 {% endfor %}
 
 litellm_settings:
-  # Pi sends OpenAI-shaped requests (`store`, and other fields a given provider may not know).
-  # Without this, the provider rejects the whole call: `ollama_chat does not support parameters:
-  # ['store']` came back as a 400 from the gateway, not from the model (measured). Dropping an
-  # unknown parameter is what a translation layer is for; the agent should not learn provider
-  # dialects, which is the whole point of the alias.
+  # Drop OpenAI parameters unsupported by downstream providers (e.g. `store` on ollama_chat).
   drop_params: true
 {% if inference_gateway_log_prompts | default(false) %}
   # Opt-in audit trail: the callback logs one JSON line per call, prompt content included.

@@ -1,6 +1,5 @@
 ---
-# tasks file for inference_gateway
-# Loopback HTTP front door: the agent holds no provider key and names no provider model.
+# Loopback HTTP gateway: agents hold no provider keys and only reference role aliases.
 
 - name: Assert the gateway's account is its own
   ansible.builtin.assert:

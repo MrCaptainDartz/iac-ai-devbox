@@ -1,5 +1,4 @@
 ---
-# handlers for firewall role
 - name: Reload UFW
   community.general.ufw:
     state: reloaded

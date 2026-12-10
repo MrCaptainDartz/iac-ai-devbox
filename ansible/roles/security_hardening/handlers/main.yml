@@ -1,5 +1,4 @@
 ---
-# handlers for security_hardening
 
 - name: Restart SSH service
   ansible.builtin.systemd_service:

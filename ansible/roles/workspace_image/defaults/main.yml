@@ -1,6 +1,5 @@
 ---
-# The sandbox image: built on this VM by buildah, loaded into microsandbox, and rebuilt only when its
-# recipe changed — the `docker compose up` behaviour, without a builder on anyone's laptop.
+# Sandbox OCI image built locally with buildah and loaded into microsandbox.
 workspace_image_src: "{{ playbook_dir }}/../image/workspace"
 workspace_image_tag: "{{ devbox_workspace_image | default('devbox/workspace:1') }}"
 workspace_image_state_dir: "/var/lib/devbox/images/workspace"

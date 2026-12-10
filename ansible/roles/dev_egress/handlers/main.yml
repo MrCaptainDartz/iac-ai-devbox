@@ -1,5 +1,4 @@
 ---
-# handlers for dev_egress
 
 - name: Reload agent egress ruleset
   ansible.builtin.systemd_service:

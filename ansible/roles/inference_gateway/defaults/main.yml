@@ -1,9 +1,7 @@
 ---
-# defaults file for inference_gateway
 inference_gateway_enabled: true
 inference_gateway_service_name: inference-gateway
-# Its own account, named after the component: system, no shell, home 0700, and the dev account
-# cannot read it (the audit checks that). `broker` was a leftover of components that no longer exist.
+# Dedicated system account (home 0700, unreadable by dev_name).
 inference_gateway_user: infer-gateway
 inference_gateway_home: "/var/lib/{{ inference_gateway_user }}"
 inference_gateway_port: 4000

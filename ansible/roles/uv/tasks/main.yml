@@ -1,5 +1,4 @@
 ---
-# tasks file for uv
 
 - name: Check if uv is already installed
   ansible.builtin.stat:
@@ -17,7 +16,3 @@
     owner: root
     group: root
   when: not uv_binary_stat.stat.exists
-
-# No per-account Python any more: the trust zone's virtualenvs build their own interpreter
-# (`uv venv --python …`, as root).
-# The dev account only ever runs the host-side runtime, which is Node/Go, not Python.

@@ -1,14 +1,5 @@
 #!/bin/bash
-# devbox-relay-key (Ansible Managed) — the only writer of the broker's authorised keys.
-#
-# A workspace exists as one line in that file: the fake key its sandbox holds, the forge that key
-# reaches, and the ONE repository it may push to. Nothing here decides what the forge allows — the
-# forge does, through the account key's own permissions. This helper only writes and removes the
-# association, because the file lives in another account's home and a sandbox must never touch it.
-#
-#   devbox-relay-key add <instance> <forge> <repo> <pubkey-file>
-#   devbox-relay-key rm  <instance>
-#   devbox-relay-key list
+# Manages single-repo forced-command entries in git-broker's authorized_keys (Ansible Managed).
 set -euo pipefail
 
 KEYS="{{ git_broker_home }}/.ssh/authorized_keys"
@@ -22,17 +13,15 @@ die() { echo "devbox-relay-key: $*" >&2; exit 1; }
 
 [ "$(id -u)" -eq 0 ] || die "this helper writes another account's keys: run it as root"
 
-usage() { sed -n '3,8p' "$0" | sed 's/^# \?//'; exit 2; }
+usage() { echo "usage: devbox-relay-key (add <instance> <forge> <repo> <pubkey-file> | rm <instance> | list)" >&2; exit 2; }
 
-# One shape only, and it is a shape that cannot leave the `command=` string: no quotes, no spaces,
-# no semicolons. A repository or an instance that fails this is refused, not escaped.
+# Strict character sets prevent escaping out of sshd's command="..." option.
 instance_ok() { [[ "$1" =~ ^[a-z0-9][a-z0-9-]{0,31}$ ]]; }
 repo_ok()     { [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; }
 forge_ok()    { grep -qxF "$1" "$FORGES" 2>/dev/null; }
 
 rebuild() {
-  # Drop ours, keep whatever else is in the file, add the current set, and replace atomically:
-  # a session that authenticates during the rewrite sees either the old file or the new one.
+  # Preserve non-devbox keys and replace authorized_keys atomically.
   local tmp
   tmp="$(mktemp "$KEYS.XXXXXX")"
   grep -v " $MARKER" "$KEYS" 2>/dev/null >"$tmp" || true

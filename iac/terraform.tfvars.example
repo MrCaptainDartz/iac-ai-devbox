@@ -1,9 +1,6 @@
-# Example file for sensitive data and configuration variables.
-# Copy this file to 'terraform.tfvars' and fill in your values.
+# Copy to terraform.tfvars and fill in deployment-specific values.
 
-# ----------------------------------------------------------------
 # Proxmox API (mandatory)
-# ----------------------------------------------------------------
 proxmox_api_url   = "https://10.x.x.x:8006/api2/json"
 proxmox_api_token = "root@pam!opentofu=xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
 
@@ -13,17 +10,10 @@ proxmox_insecure = true
 # SSH user to access Proxmox nodes (default: root)
 # proxmox_ssh_username = "root"
 
-# ----------------------------------------------------------------
-# SSH Access (mandatory)
-# ----------------------------------------------------------------
+# SSH access (mandatory)
 ssh_public_key = "ssh-rsa AAAAB3NzaC1yc... myuser@myworkstation"
 
-# ----------------------------------------------------------------
-# VM Configuration
-# All VM settings (node, resources, network, GPU passthrough)
-# are configured directly inside each VM object.
-# Only node_name and network_interfaces are mandatory.
-# ----------------------------------------------------------------
+# VM configuration (node_name and network_interfaces are mandatory per VM)
 # vm_config = {
 #   "vm-ai" = {
 #     node_name = "pve-node1"
@@ -74,9 +64,7 @@ ssh_public_key = "ssh-rsa AAAAB3NzaC1yc... myuser@myworkstation"
 #   }
 # }
 
-# ----------------------------------------------------------------
-# Optional Global Infrastructure Settings
-# ----------------------------------------------------------------
+# Optional global infrastructure settings
 
 # Cloud-Init Image & Snippets
 # ubuntu_cloud_image_url      = "https://cloud-images.ubuntu.com/releases/26.04/release/ubuntu-26.04-server-cloudimg-amd64.img"

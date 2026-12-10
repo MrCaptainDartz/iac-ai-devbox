@@ -1,6 +1,4 @@
-/* Temporary workaround for microsandbox 0.7.16 passthroughfs returning EACCES instead of
- * ENODATA on hidden xattrs (fixed upstream in microsandbox PR #2125, unreleased as of 0.9.0-rc.1).
- * Preloaded only by /usr/local/bin/ls so `ls -l` does not print spurious Permission denied errors. */
+/* Maps EACCES to ENODATA on hidden virtiofs xattrs (preloaded only by /usr/local/bin/ls). */
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>

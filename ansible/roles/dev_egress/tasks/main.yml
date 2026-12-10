@@ -1,6 +1,5 @@
 ---
-# tasks file for dev_egress
-# Filters the agent zone's egress by uid: loopback only, no name resolution.
+# Filters the agent zone's egress by UID (loopback doors + public internet only).
 
 - name: Install nftables
   ansible.builtin.apt:
@@ -44,8 +43,7 @@
     mode: '0755'
   when: dev_egress_filter_enabled | default(true)
 
-# DNS is an outbound path: the resolver is declared, not allowed wholesale. Reading it here keeps
-# the ruleset in step with what the VM actually uses.
+# Read the active host resolver so DNS egress stays scoped to it.
 - name: Read the resolvers in use
   ansible.builtin.command:
     cmd: awk '$1 == "nameserver" && $2 ~ /^[0-9.]+$/ {print $2}' /etc/resolv.conf

@@ -1,5 +1,5 @@
 #!/bin/bash
-# Builds the sandbox OCI image with buildah and loads it into msb when inputs change (usage: image-build <auto|always|never> <tag> <src> <state>).
+# Builds the sandbox OCI image with buildah and loads it into msb (usage: image-build <auto|always|never> <tag> <src> <state>).
 set -euo pipefail
 
 MODE="${1:-auto}"
@@ -19,6 +19,13 @@ say() { printf 'image-build: %s\n' "$*" >&2; }
 mkdir -p "$STATE"
 exec 9>"$LOCK_FILE"
 flock 9
+
+resolved=""
+cleanup() {
+  rm -f "$TAR" "${MANIFEST}.tmp"
+  [ -n "$resolved" ] && buildah rm "$resolved" >/dev/null 2>&1 || true
+}
+trap cleanup EXIT
 
 # Hash all recipe inputs to detect changes.
 key="$(cd "$SRC" && sha256sum Dockerfile models.json settings.json devbox-warmup.sh verify-tools.sh virtiofs-xattr-shim.c | sha256sum | awk '{print $1}')"
@@ -58,21 +65,23 @@ chmod 0644 "$TAR"
 
 say "loading into microsandbox"
 # Reclaim unused prior OCI layers BEFORE loading the new image (prune removes any image with 0 sandboxes).
-sudo -u "$SANDBOX_USER" -H "$MSB" image prune --yes >/dev/null 2>&1 || true
-sudo -u "$SANDBOX_USER" -H "$MSB" image load -i "$TAR" -t "$TAG" >&2
+sudo -u "$SANDBOX_USER" -H env MSB_LIBKRUNFW_PATH="$MSB_LIBKRUNFW" "$MSB" image prune --yes >/dev/null 2>&1 || true
+sudo -u "$SANDBOX_USER" -H env MSB_LIBKRUNFW_PATH="$MSB_LIBKRUNFW" "$MSB" image load -i "$TAR" -t "$TAG" >&2
 # Read full output before parsing (msb aborts with SIGABRT on a closed stdout pipe).
-inspect_out="$(sudo -u "$SANDBOX_USER" -H "$MSB" image inspect "$TAG" 2>/dev/null || true)"
+inspect_out="$(sudo -u "$SANDBOX_USER" -H env MSB_LIBKRUNFW_PATH="$MSB_LIBKRUNFW" "$MSB" image inspect "$TAG" 2>/dev/null || true)"
 digest="$(printf '%s\n' "$inspect_out" | awk '$1 == "Digest:" { d = $2 } END { print d }')"
 [ -n "$digest" ] || { say "loaded, but msb reports no digest"; exit 3; }
 
 mkdir -p "$STATE"
 # Record declared Dockerfile version ARGs and resolved tool versions in manifest.json.
 grep -E '^ARG [A-Z_]+_VERSION=' "$SRC/Dockerfile" | sed 's/^ARG //' > "${STATE}/versions.txt" || true
+printf '{}\n' > "${STATE}/resolved.json"
 resolved="$(buildah from "$TAG" 2>/dev/null || true)"
 if [ -n "$resolved" ]; then
   buildah run "$resolved" -- /usr/local/bin/verify-tools --json 2>/dev/null \
-    > "${STATE}/resolved.json" || true
+    > "${STATE}/resolved.json" || printf '{}\n' > "${STATE}/resolved.json"
   buildah rm "$resolved" >/dev/null 2>&1 || true
+  resolved=""
 fi
 # All jq options must precede the filter expression.
 jq -n --arg key "$key" --arg tag "$TAG" --arg digest "$digest" \
@@ -81,7 +90,8 @@ jq -n --arg key "$key" --arg tag "$TAG" --arg digest "$digest" \
       --rawfile resolved "${STATE}/resolved.json" \
       '{key: $key, tag: $tag, digest: $digest, built: $built, mode: $mode,
         versions: ($versions | split("\n") | map(select(length > 0))),
-        resolved: ($resolved | try fromjson catch {})}' > "$MANIFEST"
+        resolved: ($resolved | try fromjson catch {})}' > "${MANIFEST}.tmp"
+mv -f "${MANIFEST}.tmp" "$MANIFEST"
 
 rm -f "$TAR"
 buildah rmi --prune >/dev/null 2>&1 || true

@@ -63,7 +63,7 @@ variable "vm_config" {
     vm_id             = optional(number)
     description       = optional(string, "Managed by OpenTofu/Terraform - AI Agent Host")
     cpu_cores         = optional(number, 8)
-    cpu_type          = optional(string, "x86-64-v2-AES")
+    cpu_type          = optional(string, "host")
     memory_mb         = optional(number, 8192)
     disk_size_gb      = optional(number, 120)
     disk_datastore_id = optional(string, "local-lvm")

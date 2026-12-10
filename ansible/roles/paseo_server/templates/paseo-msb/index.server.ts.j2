@@ -58,7 +58,7 @@ const readState = (): StateMap => {
 
 function writeState(state: StateMap): void {
   mkdirSync(dirname(STATE_FILE), { recursive: true, mode: 0o700 });
-  const tmp = `${STATE_FILE}.${process.pid}.${Date.now()}.tmp`;
+  const tmp = `${STATE_FILE}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
   writeFileSync(tmp, `${JSON.stringify(state, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
   renameSync(tmp, STATE_FILE);
 }
@@ -555,7 +555,7 @@ export default function contribute(server: PluginServerContext) {
           if (!existsSync(resolve(sourcePath, ".git"))) {
             throw new Error(`[paseo-msb] Worker profile requires a Git repository in ${sourcePath}.`);
           }
-          // Scope forge matching to the top-level directory under PROJECTS_ROOT so /projects/public/* can never be promoted to a declared forge.
+          // Scope forge matching to PROJECTS_ROOT/<forge> so /projects/public/* stays public.
           const projectForgeDir = sourcePath.slice(PROJECTS_ROOT.length + 1).split("/")[0] ?? "";
           const allowedForges = projectForgeDir === "public"
             ? []
@@ -637,7 +637,7 @@ export default function contribute(server: PluginServerContext) {
           "[paseo-msb] Bots cannot spawn agents inside a Bot microVM (Bot workspaces are UI-only). Call devbox_create_workspace first, then create_agent with that workspaceId.",
         );
       }
-      // Ask-user extension is enabled by default for operator sessions, and always disabled for bot-spawned agents (or when toggled off in the UI).
+      // Ask-user is on by default for operator sessions, off for bot-spawned agents or UI toggle.
       const disableAskQuestions = isChildAgent || request.metadata?.["paseo-msb.askQuestions"] === false;
       const wrap = buildWrap("agent", live, request.cwd, disableAskQuestions);
       if (live.mode !== "bot") return { ...request, wrap };

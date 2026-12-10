@@ -2,12 +2,15 @@
 # Manages single-repo forced-command entries in git-broker's authorized_keys (Ansible Managed).
 set -euo pipefail
 
-KEYS="{{ git_broker_home }}/.ssh/authorized_keys"
+KEYS="{{ git_broker_authorized_keys }}"
 FORGES="{{ git_broker_config_dir }}/forges"
-SESSIONS="{{ git_broker_home }}/sessions"
-LOCK="{{ git_broker_home }}/.ssh/.authorized_keys.lock"
+SESSIONS="{{ git_broker_sessions_dir }}"
+LOCK="{{ git_broker_config_dir }}/.authorized_keys.lock"
 RELAY="{{ git_broker_relay }}"
+BROKER_USER="{{ git_broker_user }}"
 MARKER="devbox:"
+CLEANUP_FILES=()
+trap '(( ${#CLEANUP_FILES[@]} )) && rm -f "${CLEANUP_FILES[@]}" || true' EXIT
 
 die() { echo "devbox-relay-key: $*" >&2; exit 1; }
 
@@ -18,27 +21,36 @@ usage() { echo "usage: devbox-relay-key (add <instance> <forge> <repo> <pubkey-f
 # Strict character sets prevent escaping out of sshd's command="..." option.
 instance_ok() { [[ "$1" =~ ^[a-z0-9][a-z0-9-]{0,31}$ ]]; }
 repo_ok()     { [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; }
-forge_ok()    { grep -qxF "$1" "$FORGES" 2>/dev/null; }
+forge_ok()    { [[ "$1" =~ ^[a-z0-9][a-z0-9-]{0,31}$ ]] && grep -qxF -- "$1" "$FORGES" </dev/null 2>/dev/null; }
 
 rebuild() {
   # Preserve non-devbox keys and replace authorized_keys atomically.
   local tmp
   tmp="$(mktemp "$KEYS.XXXXXX")"
+  CLEANUP_FILES+=("$tmp")
   grep -v " $MARKER" "$KEYS" 2>/dev/null >"$tmp" || true
   for session in "$SESSIONS"/*.json; do
     [ -e "$session" ] || continue
     python3 - "$session" >>"$tmp" <<'PY'
-import json, sys
+import json, re, sys
 s = json.load(open(sys.argv[1]))
+if not (
+    re.fullmatch(r"[a-z0-9][a-z0-9-]{0,31}", s.get("instance", ""))
+    and re.fullmatch(r"[a-z0-9][a-z0-9-]{0,31}", s.get("forge", ""))
+    and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*", s.get("repo", ""))
+    and s.get("key_type") in ("ssh-ed25519", "ssh-rsa", "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521")
+    and re.fullmatch(r"[A-Za-z0-9+/]+=*", s.get("key", ""))
+    and "\n" not in s.get("command", "") and '"' not in s.get("command", "")
+):
+    raise SystemExit(1)
 print(f'restrict,command="{s["command"]}" {s["key_type"]} {s["key"]} {s["marker"]}')
 PY
   done
   sort -o "$tmp" "$tmp"
-  install -o "$BROKER_USER" -g "$BROKER_USER" -m 0600 "$tmp" "$KEYS"
-  rm -f "$tmp"
+  chown root:"$BROKER_USER" "$tmp"
+  chmod 0640 "$tmp"
+  mv -f "$tmp" "$KEYS"
 }
-
-BROKER_USER="{{ git_broker_user }}"
 
 case "${1:-}" in
   add)
@@ -47,13 +59,22 @@ case "${1:-}" in
     instance_ok "$instance" || die "instance must match [a-z0-9][a-z0-9-]*"
     forge_ok "$forge" || die "forge '$forge' is not declared in $FORGES"
     repo_ok "$repo" || die "repo must be owner/name (letters, digits, '.', '_', '-')"
-    [ -r "$pubkey" ] || die "cannot read $pubkey"
-    read -r key_type key_b64 _rest <"$pubkey" || die "$pubkey is not a public key"
-    [ -n "${key_type:-}" ] && [ -n "${key_b64:-}" ] || die "$pubkey is not a public key"
-    ssh-keygen -l -f "$pubkey" >/dev/null 2>&1 || die "$pubkey does not parse"
+    [ -f "$pubkey" ] && [ ! -L "$pubkey" ] && [ -r "$pubkey" ] || die "pubkey must be a readable regular file"
+
+    # Copy a single size-bounded line into a root-owned temp file before parsing/validating.
+    pub_tmp="$(mktemp /tmp/devbox-relay-pub.XXXXXX)"
+    CLEANUP_FILES+=("$pub_tmp")
+    head -c 4096 -- "$pubkey" | head -n 1 > "$pub_tmp"
+    read -r key_type key_b64 _rest <"$pub_tmp" || die "$pubkey is not a public key"
+    case "${key_type:-}" in
+      ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp256|ecdsa-sha2-nistp384|ecdsa-sha2-nistp521) ;;
+      *) die "unsupported public key type" ;;
+    esac
+    [[ "${key_b64:-}" =~ ^[A-Za-z0-9+/]+=*$ ]] || die "invalid public key encoding"
+    ssh-keygen -l -f "$pub_tmp" >/dev/null 2>&1 || die "$pubkey does not parse"
 
     mkdir -p "$SESSIONS"
-    chmod 0755 "$SESSIONS"
+    chmod 0700 "$SESSIONS"
     exec 9>"$LOCK"; flock 9
 
     [ -e "$SESSIONS/$instance.json" ] && die "instance $instance is already registered"
@@ -71,7 +92,7 @@ json.dump({
     "added": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
 }, open(path, "w"), indent=2)
 PY
-    chmod 0644 "$SESSIONS/$instance.json"
+    chmod 0600 "$SESSIONS/$instance.json"
     rebuild
     echo "devbox-relay-key: $instance -> $forge:$repo"
     ;;
@@ -92,6 +113,8 @@ PY
     ;;
 
   list)
+    mkdir -p "$SESSIONS"
+    exec 9>"$LOCK"; flock 9
     for session in "$SESSIONS"/*.json; do
       [ -e "$session" ] || continue
       python3 - "$session" <<'PY'

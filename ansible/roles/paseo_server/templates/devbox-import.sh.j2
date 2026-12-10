@@ -40,10 +40,8 @@ fix_parent_perms() {
 
 register_paseo_project() {
   if [ -r "$DAEMON_ENV" ]; then
-    set -a
-    # shellcheck disable=SC1090
-    source "$DAEMON_ENV"
-    set +a
+    PASEO_PASSWORD="$(awk '/^PASEO_PASSWORD=/{sub(/^PASEO_PASSWORD=/,""); print; exit}' "$DAEMON_ENV")"
+    export PASEO_PASSWORD
   fi
   "$PASEO_BIN" project create "$1" --json >/dev/null 2>&1 || true
 }

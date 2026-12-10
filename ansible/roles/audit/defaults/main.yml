@@ -49,3 +49,6 @@ audit_gateway_admin_probes:
   - "POST/key/update"
   - "POST/key/delete"
   - "GET/user/info"
+  - "POST/model/new"
+  - "POST/model/delete"
+  - "POST/health/test_connection"

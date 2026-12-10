@@ -1,0 +1,5 @@
+# Scoped loopback forwarding for Paseo Remote SSH (Ansible Managed)
+Match User {{ security_hardening_dev_name }}
+    AllowTcpForwarding local
+    PermitOpen 127.0.0.1:{{ paseo_server_port | default(6767) }} localhost:{{ paseo_server_port | default(6767) }}
+    MaxSessions 10

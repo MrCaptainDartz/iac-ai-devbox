@@ -42,8 +42,8 @@ def collect_host_temp_paths(args: list[str]) -> list[str]:
         if not candidate or not os.path.exists(candidate):
             return
         real = os.path.realpath(candidate)
-        if any(real == root or real.startswith(root + os.sep) for root in tmp_roots) and candidate not in paths:
-            paths.append(candidate)
+        if any(real != root and real.startswith(root + os.sep) for root in tmp_roots) and real not in paths:
+            paths.append(real)
 
     i = 0
     while i < len(args):
@@ -61,7 +61,7 @@ def collect_host_temp_paths(args: list[str]) -> list[str]:
 
 
 def is_paseo_mcp_url(url: str) -> bool:
-    return any(f"{h}:{PASEO_PORT}/mcp/" in url for h in ("127.0.0.1", "localhost", "host.microsandbox.internal"))
+    return any(f"{h}:{PASEO_PORT}/mcp/" in url for h in ("127.0.0.1", "[::1]", "localhost", "host.microsandbox.internal"))
 
 
 def filter_mcp_map(servers: dict) -> dict:
@@ -96,7 +96,7 @@ def strip_paseo_entries_from_js(text: str) -> str:
 def patch_temp_file_bytes(path: str, data: bytes, sandbox_mode: str) -> bytes:
     if sandbox_mode == "bot":
         target = f"http://host.microsandbox.internal:{PASEO_PORT}".encode("ascii")
-        for host in ("127.0.0.1", "localhost"):
+        for host in ("127.0.0.1", "[::1]", "localhost"):
             data = data.replace(f"http://{host}:{PASEO_PORT}".encode("ascii"), target)
         return data
 
@@ -122,19 +122,20 @@ def patch_temp_file_bytes(path: str, data: bytes, sandbox_mode: str) -> bytes:
 
 
 def add_file_to_tar(tar: tarfile.TarFile, path: str, arcname: str, sandbox_mode: str) -> None:
-    if os.path.isfile(path) and not os.path.islink(path):
+    if os.path.islink(path):
+        return
+    if os.path.isfile(path):
         with open(path, "rb") as fh:
             patched = patch_temp_file_bytes(path, fh.read(), sandbox_mode)
         info = tar.gettarinfo(path, arcname=arcname)
         info.size = len(patched)
         tar.addfile(info, io.BytesIO(patched))
-    else:
-        tar.add(path, arcname=arcname)
 
 
 def sync_temp_paths_to_guest(port: str, paths: list[str], sandbox_mode: str) -> None:
     if not paths:
         return
+    tmp_roots = {r for p in ("/tmp", tempfile.gettempdir()) for r in (p, os.path.realpath(p))}
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w") as tar:
         for p in paths:
@@ -144,13 +145,14 @@ def sync_temp_paths_to_guest(port: str, paths: list[str], sandbox_mode: str) -> 
                 for root_dir, dirs, files in os.walk(p):
                     for d in dirs:
                         full = os.path.join(root_dir, d)
-                        tar.add(full, arcname=full.lstrip("/"), recursive=False)
+                        if not os.path.islink(full):
+                            tar.add(full, arcname=full.lstrip("/"), recursive=False)
                     for f in files:
                         full = os.path.join(root_dir, f)
                         add_file_to_tar(tar, full, full.lstrip("/"), sandbox_mode)
             else:
                 parent = os.path.dirname(p)
-                if parent and parent != "/":
+                if parent and parent != "/" and parent not in tmp_roots:
                     tar.add(parent, arcname=parent.lstrip("/"), recursive=False)
                 add_file_to_tar(tar, p, arcname, sandbox_mode)
     proc = subprocess.run(

@@ -5,7 +5,8 @@ self="$0"
 raw="${2:-}"
 
 refuse() {
-  logger -t git-broker "refused: ${*:0:160}"
+  local msg="$*"
+  logger -t git-broker "refused: ${msg:0:160}"
   echo "git-broker: refused" >&2
   exit 1
 }
@@ -31,6 +32,7 @@ else
 fi
 
 [ -n "$forge" ] && [ -n "$repo" ] || refuse "forced command without --forge and --repo"
+[[ "$repo" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || refuse "invalid repo"
 [ -n "$cmd" ] || refuse "empty request"
 
 # One verb, one repository, no third word: an argument the relay does not model is an argument refused.

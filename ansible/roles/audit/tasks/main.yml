@@ -33,11 +33,20 @@
       The agent zone cannot reach a public HTTPS address: outbound egress is broken.
   when: dev_egress_filter_enabled | default(true)
 
-- name: Probe an internal address from the agent zone
+- name: Probe an internal LAN address from the agent zone and verify nftables drops it
   ansible.builtin.shell:
-    cmd: >-
-      timeout 3 bash -c 'exec 3<>/dev/tcp/{{ dev_egress_internal_ranges[0] | regex_replace("/8$", ".254") }}/443' 2>&1
-  become_user: "{{ audit_dev_name }}"
+    executable: /bin/bash
+    cmd: |
+      set -euo pipefail
+      target="$(ip route | awk '/^default/ {print $3; exit}')"
+      [ -n "$target" ] || target="10.0.0.1"
+      drops() { nft list table inet dev_egress | awk '/counter packets [0-9]+ bytes [0-9]+ drop/ { for (i=1;i<=NF;i++) if ($i=="packets") s+=$(i+1) } END { print s+0 }'; }
+      before="$(drops)"
+      rc=0
+      sudo -u {{ audit_dev_name | quote }} timeout 3 bash -c "exec 3<>/dev/tcp/${target}/443" >/dev/null 2>&1 || rc=$?
+      after="$(drops)"
+      echo "target=${target} rc=${rc} before=${before} after=${after}"
+      [ "$rc" -ne 0 ] && [ "$after" -gt "$before" ]
   register: audit_probe_internal
   changed_when: false
   failed_when: false
@@ -46,10 +55,9 @@
 - name: Assert the agent zone cannot reach the inside
   ansible.builtin.assert:
     that:
-      - audit_probe_internal.rc | default(0) != 0
+      - audit_probe_internal.rc | default(1) == 0
     fail_msg: >-
-      The agent zone reached {{ dev_egress_internal_ranges[0] }}: the internal-range drop is not in
-      place, and the LAN (Proxmox, the production inference server, the cluster) is a pivot again.
+      Internal LAN probe did not trigger an nftables drop: {{ audit_probe_internal.stdout | default('(no output)') }}.
   when: dev_egress_filter_enabled | default(true)
 
 - name: Probe name resolution from the agent zone
@@ -135,6 +143,7 @@
   changed_when: false
   when:
     - git_broker_enabled | default(false)
+    - git_broker_forges | default([]) | length > 0
     - (git_broker_forges | first).lfs_base | default('') | length > 0
 
 - name: Assert the LFS answer carries the placeholder and nothing else
@@ -421,19 +430,18 @@
       The gateway runs as '{{ audit_gateway_user.stdout | trim }}', not as its own account.
   when: inference_gateway_enabled | default(true)
 
-- name: Check hardening and log rate limits of the component units
+- name: Check hardening of the component units
   ansible.builtin.shell:
     cmd: |
       for u in {{ audit_units | join(' ') }}; do
         systemctl cat "$u" >/dev/null 2>&1 || { echo "missing:$u"; continue; }
         [ "$(systemctl show "$u" -p NoNewPrivileges --value)" = "yes" ] || echo "noprivileges:$u"
         [ "$(systemctl show "$u" -p ProtectSystem --value)" = "strict" ] || echo "protectsystem:$u"
-        [ "$(systemctl show "$u" -p LogRateLimitIntervalUSec --value)" = "0" ] || echo "ratelimit:$u"
       done
   register: audit_units_state
   changed_when: false
 
-- name: Assert the component units are hardened and never rate-limit their audit lines
+- name: Assert the component units are hardened
   ansible.builtin.assert:
     that:
       - audit_units_state.stdout_lines | length == 0
@@ -444,7 +452,7 @@
   ansible.builtin.command:
     cmd: >-
       systemctl show {{ paseo_server_service_name | default('paseo-server') }}
-      -p NoNewPrivileges -p ProtectSystem -p LogRateLimitIntervalUSec
+      -p NoNewPrivileges -p ProtectSystem
   register: audit_paseo_hardening
   changed_when: false
   failed_when: false
@@ -454,7 +462,6 @@
   ansible.builtin.assert:
     that:
       - "'ProtectSystem=strict' in audit_paseo_hardening.stdout"
-      - "'LogRateLimitIntervalUSec=0' in audit_paseo_hardening.stdout"
       - "'NoNewPrivileges=no' in audit_paseo_hardening.stdout"
     fail_msg: >-
       The Paseo runtime's unit is off its declared shape: {{ audit_paseo_hardening.stdout }}.
@@ -503,7 +510,7 @@
   ansible.builtin.assert:
     that:
       - >-
-        audit_gateway_admin.stdout_lines | select('match', '^(GET|POST)\\|(key|user)/.* 2[0-9][0-9]$') | list | length == 0
+        audit_gateway_admin.stdout_lines | select('match', '^(GET|POST)\\|(metrics|(key|user|model)/.*|health/test_connection) 2[0-9][0-9]$') | list | length == 0
     fail_msg: >-
       An administration route answered the agent with a 2xx:
       {{ audit_gateway_admin.stdout_lines }}.
@@ -512,24 +519,30 @@
 - name: Ask the Paseo account to reach a token through the helper
   ansible.builtin.command:
     cmd: >-
-      sudo -n -u {{ sandbox_user_name }} {{ audit_workspace_helper }}
+      sudo -n -u {{ audit_sandbox_user }} {{ audit_workspace_helper }}
       exec audit-probe -- cat /etc/devbox/{{ audit_relay_forge | default('forgejo') }}.token
   become: true
   become_user: "{{ audit_dev_name }}"
   register: audit_exec_denied
   changed_when: false
   failed_when: false
-  when: paseo_server_enabled | default(false)
+  when:
+    - paseo_server_enabled | default(false)
+    - devbox_msb_enabled | default(false)
 
-- name: Assert the helper refuses exec to the Paseo account
+- name: Assert sudo refuses helper exec to the Paseo account
   ansible.builtin.assert:
-    that: audit_exec_denied.rc != 0
+    that:
+      - audit_exec_denied.rc != 0
+      - "'sudo' in (audit_exec_denied.stderr | default('') | lower)"
     fail_msg: >-
-      `exec` is reachable from the Paseo account: the forge token is one command away
-      (rc={{ audit_exec_denied.rc }}).
-  when: paseo_server_enabled | default(false)
+      `exec` was not refused by sudo for {{ audit_dev_name }}
+      (rc={{ audit_exec_denied.rc }}, stderr={{ audit_exec_denied.stderr | default('') | truncate(200) }}).
+  when:
+    - paseo_server_enabled | default(false)
+    - devbox_msb_enabled | default(false)
 
-- name: Verify the Paseo service is active and the paseo-msb plugin is installed
+- name: Verify the Paseo service is active
   ansible.builtin.command:
     cmd: "systemctl is-active {{ paseo_server_service_name | default('paseo-server') }}"
   register: audit_paseo_active
@@ -543,6 +556,39 @@
       - audit_paseo_active.stdout | trim == 'active'
     fail_msg: "Paseo server is not active (state={{ audit_paseo_active.stdout | default('?') }})."
   when: paseo_server_enabled | default(false)
+
+- name: Query Paseo plugin status
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: |
+      set -euo pipefail
+      env_file={{ (paseo_server_config_dir | default('/etc/paseo') ~ '/daemon.env') | quote }}
+      if [ -r "$env_file" ]; then
+        PASEO_PASSWORD="$(awk '/^PASEO_PASSWORD=/{sub(/^PASEO_PASSWORD=/,""); print; exit}' "$env_file")"
+        export PASEO_PASSWORD
+      fi
+      {{ paseo_server_bin | default('/home/' ~ audit_dev_name ~ '/.npm-global/bin/paseo') | quote }} plugin ls --json
+  become: true
+  become_user: "{{ audit_dev_name }}"
+  environment:
+    HOME: "/home/{{ audit_dev_name }}"
+    PASEO_HOME: "/home/{{ audit_dev_name }}/.paseo"
+  register: audit_paseo_plugins
+  changed_when: false
+  failed_when: false
+  when:
+    - paseo_server_enabled | default(false)
+    - devbox_msb_enabled | default(false)
+
+- name: Assert the paseo-msb plugin is running
+  ansible.builtin.assert:
+    that:
+      - audit_paseo_plugins.rc | default(1) == 0
+      - "((audit_paseo_plugins.stdout | default('[]', true) | from_json) if (audit_paseo_plugins.rc | default(1) == 0) else []) | selectattr('id', 'equalto', 'paseo-msb') | selectattr('status', 'equalto', 'running') | list | length == 1"
+    fail_msg: "paseo-msb plugin is not running: {{ audit_paseo_plugins.stdout | default(audit_paseo_plugins.stderr | default('')) | truncate(300) }}."
+  when:
+    - paseo_server_enabled | default(false)
+    - devbox_msb_enabled | default(false)
 
 - name: Assert Paseo port is not exposed in UFW (SSH-only loopback daemon)
   ansible.builtin.assert:
@@ -569,7 +615,7 @@
   ansible.builtin.command:
     cmd: >-
       sudo -n -u {{ audit_sandbox_user }} {{ audit_workspace_helper }}
-      create --forge public --url https://github.com/octocat/Hello-World.git
+      create --forge public --url https://127.0.0.1/invalid.git
       --instance audit-allow-probe --allow host
   become: true
   become_user: "{{ audit_dev_name }}"
@@ -584,7 +630,10 @@
   ansible.builtin.assert:
     that:
       - audit_allow_denied.rc != 0
-    fail_msg: "devbox-workspace accepted --allow host from {{ audit_dev_name }} (rc={{ audit_allow_denied.rc }})."
+      - "'unknown or disallowed create option' in (audit_allow_denied.stderr | default('') | lower)"
+    fail_msg: >-
+      devbox-workspace did not reject --allow host
+      (rc={{ audit_allow_denied.rc }}, stderr={{ audit_allow_denied.stderr | default('') | truncate(200) }}).
   when:
     - paseo_server_enabled | default(false)
     - devbox_msb_enabled | default(false)

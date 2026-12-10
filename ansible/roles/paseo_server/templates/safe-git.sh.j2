@@ -10,52 +10,112 @@ STATE_FILE = {{ (paseo_server_user_home ~ "/.paseo/msb-workspaces.json") | to_js
 ENDPOINT_KEY = {{ paseo_server_endpoint_key | to_json }}
 SSH_HOST = {{ devbox_workspace_ssh_host | default("127.0.0.1") | to_json }}
 REAL_GIT = "/usr/bin/git"
-GLOBAL_VALUE_OPTS = {"-c", "--config-env", "--exec-path", "--namespace", "--super-prefix", "--list-cmds"}
+GLOBAL_VALUE_OPTS = {"-c", "--config-env", "--namespace", "--super-prefix", "--attr-source"}
+REPO_ARG_SUBCMDS = {"clone", "fetch", "pull", "ls-remote", "archive", "bundle", "submodule"}
+UNSAFE_HOST_ENV = (
+    "GIT_SSH", "GIT_SSH_COMMAND", "GIT_EXTERNAL_DIFF", "GIT_PAGER", "GIT_EDITOR",
+    "GIT_ASKPASS", "GIT_EXEC_PATH", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_TEMPLATE_DIR", "GIT_PROXY_COMMAND",
+)
+UNSAFE_CONFIG_EXACT = {
+    "core.fsmonitor", "core.hookspath", "core.sshcommand", "core.editor", "core.pager",
+    "core.askpass", "core.gitproxy", "core.alternaterefscommand", "http.proxy", "sequence.editor",
+}
+UNSAFE_CONFIG_PREFIXES = (
+    "credential.", "gpg.", "diff.", "pager.", "filter.", "alias.", "protocol.",
+    "uploadpack.", "receivepack.", "include.", "includeif.",
+)
 
 
-def abs_real(p: str) -> str:
+def abs_lex(p: str, base: str | None = None) -> str:
+    return os.path.abspath(p if os.path.isabs(p) or not base else os.path.join(base, p))
+
+
+def abs_real(p: str, base: str | None = None) -> str:
+    lex = abs_lex(p, base)
     try:
-        return os.path.realpath(p)
+        return os.path.realpath(lex)
     except OSError:
-        return os.path.abspath(p)
+        return lex
+
+
+def path_in(child: str, parent: str) -> bool:
+    return child == parent or child.startswith(parent + os.sep)
 
 
 def is_inside(child: str, parent: str) -> bool:
-    c, p = abs_real(child), abs_real(parent)
-    return c == p or c.startswith(p + os.sep)
+    return path_in(abs_real(child), abs_real(parent))
 
 
-def parse_global_git_opts(args: list[str]) -> tuple[list[str], list[str]]:
+def check_boundary(raw: str, base: str | None = None) -> str:
+    lex = abs_lex(raw, base)
+    real = abs_real(raw, base)
+    if path_in(lex, WORK_ROOT) != path_in(real, WORK_ROOT):
+        sys.stderr.write(f"fatal: refused symlink crossing sandbox boundary: {raw}\n")
+        sys.exit(128)
+    return real
+
+
+def is_unsafe_config_kv(kv: str) -> bool:
+    key = kv.split("=", 1)[0].strip().lower()
+    return key in UNSAFE_CONFIG_EXACT or any(key.startswith(p) for p in UNSAFE_CONFIG_PREFIXES)
+
+
+def parse_global_git_opts(args: list[str]) -> tuple[list[str], list[str], bool]:
     # Scan only global options before the subcommand so subcommand flags (e.g. `git diff -C`) are ignored.
     paths, norm, i = [], list(args), 0
+    cur_dir = abs_real(os.getcwd()) if os.path.exists(".") else "/"
+    has_unsafe_cfg = False
     while i < len(norm):
         a = norm[i]
         if a == "--" or not a.startswith("-"):
             break
-        if a in ("-C", "--git-dir", "--work-tree") and i + 1 < len(norm):
-            rp = abs_real(norm[i + 1])
+        if a == "-C" and i + 1 < len(norm):
+            rp = check_boundary(norm[i + 1], cur_dir)
+            cur_dir = rp
             paths.append(rp)
             norm[i + 1] = rp
             i += 2
             continue
         if a.startswith("-C") and len(a) > 2:
-            rp = abs_real(a[2:])
+            rp = check_boundary(a[2:], cur_dir)
+            cur_dir = rp
             paths.append(rp)
             norm[i] = f"-C{rp}"
             i += 1
             continue
+        if a in ("--git-dir", "--work-tree") and i + 1 < len(norm):
+            rp = check_boundary(norm[i + 1], cur_dir)
+            paths.append(rp)
+            norm[i + 1] = rp
+            i += 2
+            continue
         for prefix in ("--git-dir=", "--work-tree="):
             if a.startswith(prefix):
-                rp = abs_real(a[len(prefix) :])
+                rp = check_boundary(a[len(prefix) :], cur_dir)
                 paths.append(rp)
                 norm[i] = f"{prefix}{rp}"
                 break
         else:
+            if a == "--config-env" or a.startswith("--config-env="):
+                has_unsafe_cfg = True
+            elif a == "-c" and i + 1 < len(norm):
+                if is_unsafe_config_kv(norm[i + 1]):
+                    has_unsafe_cfg = True
+            elif a.startswith("-c") and len(a) > 2:
+                if is_unsafe_config_kv(a[2:]):
+                    has_unsafe_cfg = True
             if a in GLOBAL_VALUE_OPTS and i + 1 < len(norm):
                 i += 2
                 continue
         i += 1
-    return paths, norm
+    # Check repository path/URL arguments only for subcommands that read another repository.
+    if i < len(norm) and norm[i] in REPO_ARG_SUBCMDS:
+        for tok in norm[i + 1 :]:
+            candidate = tok[7:] if tok.startswith("file://") else tok
+            if WORK_ROOT in candidate:
+                paths.append(check_boundary(candidate, cur_dir))
+    return paths, norm, has_unsafe_cfg
 
 
 def find_sandbox(target: str) -> dict | None:
@@ -71,21 +131,35 @@ def find_sandbox(target: str) -> dict | None:
 
 def main() -> None:
     args = sys.argv[1:]
-    opt_paths, norm_args = parse_global_git_opts(args)
-    env_git_dir, env_work_tree = os.environ.get("GIT_DIR"), os.environ.get("GIT_WORK_TREE")
+    opt_paths, norm_args, has_unsafe_cfg = parse_global_git_opts(args)
+    env_git_dir = os.environ.get("GIT_DIR")
+    env_work_tree = os.environ.get("GIT_WORK_TREE")
+    env_common_dir = os.environ.get("GIT_COMMON_DIR")
+    env_alt_dirs = os.environ.get("GIT_ALTERNATE_OBJECT_DIRECTORIES", "")
 
-    candidates = list(opt_paths) + [abs_real(v) for v in (env_git_dir, env_work_tree) if v]
+    candidates = list(opt_paths)
+    for val in (env_git_dir, env_work_tree, env_common_dir):
+        if val:
+            candidates.append(check_boundary(val))
+    for part in env_alt_dirs.split(os.pathsep):
+        if part:
+            candidates.append(check_boundary(part))
     try:
-        candidates.append(abs_real(os.getcwd()))
+        candidates.append(check_boundary(os.getcwd()))
     except OSError:
         pass
 
-    work_target = next((d for d in candidates if is_inside(d, WORK_ROOT)), None)
+    work_target = next((d for d in candidates if path_in(d, WORK_ROOT)), None)
     if work_target is not None:
         rec = find_sandbox(work_target)
         if not rec or not rec.get("port"):
             sys.stderr.write(f"fatal: no active microVM sandbox found for {work_target}\n")
             sys.exit(128)
+        # Refuse if any candidate crosses into a different sandbox's projectRoot.
+        for c in candidates:
+            if path_in(c, WORK_ROOT) and not is_inside(c, rec["projectRoot"]):
+                sys.stderr.write(f"fatal: refused cross-sandbox git path: {c}\n")
+                sys.exit(128)
         try:
             cwd = abs_real(os.getcwd())
             if not is_inside(cwd, rec["projectRoot"]):
@@ -104,11 +178,21 @@ def main() -> None:
             "-p", str(rec["port"]), f"root@{SSH_HOST}", "--", remote_cmd,
         ])
 
+    if has_unsafe_cfg:
+        sys.stderr.write("fatal: unsafe -c/--config-env override is disabled for host-side git wrapper\n")
+        sys.exit(128)
+    for k in UNSAFE_HOST_ENV:
+        os.environ.pop(k, None)
+    os.environ["GIT_CONFIG_NOSYSTEM"] = "1"
+    os.environ["GIT_CONFIG_GLOBAL"] = "/dev/null"
+    os.environ["GIT_LFS_SKIP_SMUDGE"] = "1"
     safe_flags = [
+        "--no-pager",
         "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
         "-c", "core.sshCommand=/bin/false", "-c", "credential.helper=",
         "-c", "gpg.program=/bin/false", "-c", "gpg.ssh.program=/bin/false",
         "-c", "log.showSignature=false", "-c", "core.pager=cat",
+        "-c", "protocol.ext.allow=never",
     ]
     os.execv(REAL_GIT, [REAL_GIT] + safe_flags + args)
 

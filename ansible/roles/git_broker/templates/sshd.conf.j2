@@ -4,7 +4,7 @@ ListenAddress 127.0.0.1
 HostKey {{ git_broker_host_key }}
 PidFile /run/{{ git_broker_service_name }}/sshd.pid
 AllowUsers {{ git_broker_user }}
-AuthorizedKeysFile {{ git_broker_home }}/.ssh/authorized_keys
+AuthorizedKeysFile {{ git_broker_authorized_keys }}
 # The trust zone user has no password: sshd refuses a locked account unless PAM carries the check.
 UsePAM yes
 PasswordAuthentication no

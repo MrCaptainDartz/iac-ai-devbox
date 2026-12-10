@@ -73,6 +73,8 @@
 - name: Check installed Paseo CLI version
   ansible.builtin.command:
     cmd: "{{ paseo_server_bin }} --version"
+  become: true
+  become_user: "{{ paseo_server_user }}"
   register: paseo_installed_version
   changed_when: false
   failed_when: false
@@ -131,12 +133,6 @@
     - { name: node, src: "{{ paseo_server_node_root }}/bin/node" }
     - { name: npm, src: "{{ paseo_server_node_root }}/bin/npm" }
     - { name: pi, src: "{{ paseo_server_node_root }}/bin/pi" }
-  when: paseo_server_enabled | default(false)
-
-- name: Ensure /usr/local/bin/paseo symlink does not exist globally
-  ansible.builtin.file:
-    path: /usr/local/bin/paseo
-    state: absent
   when: paseo_server_enabled | default(false)
 
 - name: Ensure local output directory exists
@@ -240,15 +236,15 @@
     - { src: host-pi-settings.json.j2, dest: settings.json }
   when: paseo_server_enabled | default(false)
 
-# Deep-merge Ansible-managed keys over existing config.json (Ansible wins on conflict; UI profiles/settings are preserved).
+# Deep-merge Ansible-managed keys into config.json (Ansible wins; UI settings preserved).
 - name: Merge managed Paseo daemon configuration without clobbering UI settings
   ansible.builtin.shell:
     executable: /bin/bash
     cmd: |
       set -euo pipefail
       cfg={{ (paseo_server_user_home ~ '/.paseo/config.json') | quote }}
-      managed="$(mktemp)"
-      merged="$(mktemp)"
+      managed="$(mktemp "$cfg.managed.XXXXXX")"
+      merged="$(mktemp "$cfg.merged.XXXXXX")"
       trap 'rm -f "$managed" "$merged"' EXIT
       cat > "$managed" <<'JSON'
       {{ lookup('ansible.builtin.template', 'paseo-config.json.j2') }}
@@ -261,8 +257,11 @@
       if [ -f "$cfg" ] && cmp -s "$cfg" "$merged"; then
         exit 0
       fi
-      install -o {{ paseo_server_user | quote }} -g {{ paseo_server_user | quote }} -m 0600 "$merged" "$cfg"
+      chmod 0600 "$merged"
+      mv -f "$merged" "$cfg"
       echo CHANGED
+  become: true
+  become_user: "{{ paseo_server_user }}"
   register: paseo_config_merge
   changed_when: "'CHANGED' in paseo_config_merge.stdout"
   when: paseo_server_enabled | default(false)
@@ -377,10 +376,10 @@
     executable: /bin/bash
     cmd: |
       set -euo pipefail
-      if [ -r {{ (paseo_server_config_dir ~ '/daemon.env') | quote }} ]; then
-        set -a
-        source {{ (paseo_server_config_dir ~ '/daemon.env') | quote }}
-        set +a
+      env_file={{ (paseo_server_config_dir ~ '/daemon.env') | quote }}
+      if [ -r "$env_file" ]; then
+        PASEO_PASSWORD="$(awk '/^PASEO_PASSWORD=/{sub(/^PASEO_PASSWORD=/,""); print; exit}' "$env_file")"
+        export PASEO_PASSWORD
       fi
       bot_root={{ paseo_server_bot_root | quote }}
       if {{ paseo_server_bin | quote }} project ls --json | jq -e --arg p "$bot_root" '(if type == "array" then . else (.projects // .entries // []) end) | any(.[]; (.path // .rootPath // .cwd) == $p)' >/dev/null 2>&1; then

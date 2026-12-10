@@ -18,6 +18,7 @@
     group: "{{ sandbox_user_name }}"
     groups: "{{ sandbox_user_shared_group }}"
     append: true
+    password_expire_max: -1
     state: present
 
 - name: Put the Paseo account in the shared group
@@ -57,10 +58,11 @@
     creates: "/var/lib/systemd/linger/{{ sandbox_user_name }}"
   when: sandbox_user_linger | default(true)
 
-# Strictly excludes `exec` so paseo cannot run arbitrary commands as devbox.
+# Strictly excludes `exec` and `serve` so paseo cannot run arbitrary commands as devbox.
 - name: Let the Paseo account drive the workspace helper (without exec)
   ansible.builtin.copy:
     content: |
+      Defaults:{{ sandbox_user_orchestrator_name }} env_reset, !setenv
       {{ sandbox_user_orchestrator_name }} ALL=({{ sandbox_user_name }}) NOPASSWD: \
         {{ sandbox_user_helper }} create *, \
         {{ sandbox_user_helper }} destroy *, \
@@ -68,7 +70,6 @@
         {{ sandbox_user_helper }} resume *, \
         {{ sandbox_user_helper }} import *, \
         {{ sandbox_user_helper }} cleanup-import *, \
-        {{ sandbox_user_helper }} serve *, \
         {{ sandbox_user_helper }} ls, \
         {{ sandbox_user_helper }} ls --json, \
         {{ sandbox_user_helper }} prune, \

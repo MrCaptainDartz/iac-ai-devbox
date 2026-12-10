@@ -1,12 +1,23 @@
 ---
 
-- name: Deploy SSH security hardening configuration
+- name: Deploy SSH global security hardening configuration (first-match-wins before cloud-init)
   ansible.builtin.template:
     src: 99-security-hardening.conf.j2
-    dest: /etc/ssh/sshd_config.d/99-security-hardening.conf
+    dest: /etc/ssh/sshd_config.d/00-security-hardening.conf
     owner: root
     group: root
     mode: '0600'
+    validate: '/usr/sbin/sshd -t -f %s'
+  notify: Restart SSH service
+
+- name: Deploy SSH Match User block for Paseo loopback forwarding
+  ansible.builtin.template:
+    src: 90-paseo-match.conf.j2
+    dest: /etc/ssh/sshd_config.d/90-paseo-match.conf
+    owner: root
+    group: root
+    mode: '0600'
+  when: paseo_server_enabled | default(false)
   notify: Restart SSH service
 
 - name: Deploy kernel sysctl security hardening parameters
@@ -228,7 +239,7 @@
     group: root
     mode: '0600'
   when: security_hardening_auditd_enabled | default(true)
-  notify: Restart Auditd service
+  notify: Reload Auditd rules
 
 - name: Ensure auditd service is enabled and started
   ansible.builtin.service:

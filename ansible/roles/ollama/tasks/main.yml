@@ -4,15 +4,27 @@
     path: /usr/local/bin/ollama
   register: ollama_bin
 
+- name: Create root-owned Ollama installer cache directory
+  ansible.builtin.file:
+    path: /var/cache/ollama
+    state: directory
+    owner: root
+    group: root
+    mode: '0700'
+  when: not ollama_bin.stat.exists
+
 - name: Download Ollama installation script
   ansible.builtin.get_url:
     url: https://ollama.com/install.sh
-    dest: /tmp/install_ollama.sh
-    mode: '0755'
+    dest: /var/cache/ollama/install.sh
+    owner: root
+    group: root
+    mode: '0700'
+    force: true
   when: not ollama_bin.stat.exists
 
 - name: Execute Ollama installation script
-  ansible.builtin.command: /tmp/install_ollama.sh
+  ansible.builtin.command: /var/cache/ollama/install.sh
   when: not ollama_bin.stat.exists
   changed_when: not ollama_bin.stat.exists
   register: ollama_install

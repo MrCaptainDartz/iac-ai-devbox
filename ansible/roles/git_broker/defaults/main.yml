@@ -7,7 +7,7 @@ git_broker_service_name: git-broker-ssh
 git_broker_ssh_port: 2222
 git_broker_dev_name: "{{ dev_name }}"
 git_broker_sandbox_user: "{{ sandbox_user_name | default('devbox') }}"
-git_broker_memory_max: "64M"
+git_broker_memory_max: "256M"
 git_broker_root: /opt/git-broker
 git_broker_bin_dir: "{{ git_broker_root }}/bin"
 git_broker_relay: "{{ git_broker_bin_dir }}/relay"
@@ -16,7 +16,8 @@ git_broker_config_dir: /etc/git-broker
 git_broker_host_key: "{{ git_broker_config_dir }}/ssh_host_ed25519_key"
 git_broker_sshd_conf: "{{ git_broker_config_dir }}/sshd.conf"
 git_broker_known_hosts: "{{ git_broker_config_dir }}/known_hosts"
-git_broker_sessions_dir: "{{ git_broker_home }}/sessions"
+git_broker_authorized_keys: "{{ git_broker_config_dir }}/authorized_keys"
+git_broker_sessions_dir: "{{ git_broker_config_dir }}/sessions"
 
 # Placeholder substituted by microsandbox outside the guest (HTTP Basic `<token>:` for Forgejo LFS).
 git_broker_lfs_placeholder: '$MSB_FORGE_TOKEN'

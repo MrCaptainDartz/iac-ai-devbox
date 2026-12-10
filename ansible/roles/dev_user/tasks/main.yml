@@ -5,7 +5,7 @@
     that:
       - dev_user_name is defined
       - dev_user_name is string
-      - dev_user_name is match('^[a-z0-9-]+$')
+      - dev_user_name is match('^[a-z][a-z0-9-]*$')
     fail_msg: "Invalid dev_user_name '{{ dev_user_name }}'. It must contain only lowercase letters, digits, and hyphens."
     success_msg: "Valid dev_user_name: {{ dev_user_name }}"
 
@@ -16,6 +16,7 @@
     shell: /bin/bash
     create_home: true
     home: "/home/{{ dev_user_name }}"
+    password_expire_max: -1
     state: present
 
 - name: Ensure agent user home directory has correct ownership and permissions

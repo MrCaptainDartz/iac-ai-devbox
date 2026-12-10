@@ -28,7 +28,8 @@ ENDPOINT_KEY={{ devbox_orchestrator_endpoint_key | quote }}
 export MSB_LIBKRUNFW_PATH={{ devbox_msb_libkrunfw | quote }}
 
 cd /
-export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+unset DBUS_SESSION_BUS_ADDRESS
 
 say() { printf 'devbox-workspace: %s\n' "$*" >&2; }
 die() { printf 'devbox-workspace: %s\n' "$1" >&2; exit "${2:-1}"; }
@@ -100,7 +101,7 @@ for *_, sockaddr in infos:
 PY
 }
 
-forge_exists() { forge_name_ok "$1" && { [ -r "$TOKEN_DIR/$1.token" ] || grep -qxF "$1" /etc/git-broker/forges 2>/dev/null; }; }
+forge_exists() { forge_name_ok "$1" && { [ -r "$TOKEN_DIR/$1.token" ] || [ -n "$(forge_detail "$1" 2)" ]; }; }
 forge_detail() { awk -v want="$1" -v col="$2" '$1 == want { print $col; exit }' /etc/devbox/forges.detail 2>/dev/null; }
 find_instance() { instance_ok "$1" && find "$ROOT" -mindepth 3 -maxdepth 3 -type d -name "$1" ! -path "$IMPORTS_DIR/*" -print -quit 2>/dev/null || true; }
 meta_get() { jq -r "$1" "$2/meta.json"; }
@@ -218,9 +219,10 @@ cmd_create() {
   local dir="$ROOT/$owner/$name/$instance"
   if [ -f "$dir/meta.json" ]; then
     [ "$(meta_get '.creating // false' "$dir" 2>/dev/null || echo false)" = "true" ] && { exec 8>&-; die "instance '$instance' is currently being created" 3; }
+    local recorded_forge; recorded_forge="$(meta_get .forge "$dir" 2>/dev/null || echo none)"
     exec 8>&-
     say "instance $instance already exists, replaying"
-    run_msb_with_forge "$forge" "$MSB" start "$instance" >/dev/null 2>&1 || true
+    run_msb_with_forge "$recorded_forge" "$MSB" start "$instance" >/dev/null 2>&1 || true
     systemctl --user start "devbox-workspace@$instance" >/dev/null 2>&1 || true
     json_connection "$dir"
     return 0
@@ -255,7 +257,7 @@ cmd_create() {
         '{repo: $repo, mode: $mode, forge: $forge, url: $url, branch: $branch, sha: "", instance: $instance,
           port: ($port | tonumber), projectRoot: $root, sessionsDir: $sessions, keyFile: $key, dir: $dir,
           created: $created, image: $image, imageDigest: "pending", creating: true}' \
-    > "$dir/meta.json"
+    > "$dir/meta.json.tmp" && mv -f "$dir/meta.json.tmp" "$dir/meta.json"
   ROLLBACK=1; MADE_DIR="$dir"; MADE_PARENTS="$ROOT/$owner/$name $ROOT/$owner"
   exec 8>&-
 
@@ -351,7 +353,7 @@ CONF
         '{repo: $repo, mode: $mode, forge: $forge, url: $url, branch: $branch, sha: $sha, instance: $instance,
           port: ($port | tonumber), projectRoot: $root, sessionsDir: $sessions, keyFile: $key, dir: $dir,
           created: $created, image: $image, imageDigest: $image_digest}' \
-    > "$dir/meta.json"
+    > "$dir/meta.json.tmp" && mv -f "$dir/meta.json.tmp" "$dir/meta.json"
 
   systemctl --user start "devbox-workspace@$instance" >&2 || { journalctl --user -u "devbox-workspace@$instance" -n 20 >&2 || true; die "SSH endpoint failed to start" 3; }
   sleep 1
@@ -413,6 +415,9 @@ cmd_destroy() {
 
   local dir; dir="$(find_instance "$instance")"
   [ -n "$dir" ] || { exec 8>&-; say "unknown instance: $instance"; exit 0; }
+  if [ "$(meta_get '.creating // false' "$dir" 2>/dev/null || echo false)" = "true" ]; then
+    exec 8>&-; die "instance '$instance' is currently being created" 3
+  fi
 
   # Never run host-side git on a guest-writable clone.
   systemctl --user stop "devbox-workspace@$instance" >/dev/null 2>&1 8>&- || true
@@ -481,6 +486,7 @@ cmd_prune() {
   local apply="${1:-}"
   while IFS=$'\t' read -r instance _repo; do
     [ -n "${instance:-}" ] || continue
+    [ -d "$IMPORTS_DIR/$instance" ] && continue
     if [ -z "$(find_instance "$instance")" ]; then
       say "stale relay session: $instance"
       [ "$apply" = "--apply" ] && sudo -n "$RELAY_KEY_HELPER" rm "$instance" >&2
@@ -501,7 +507,9 @@ cmd_doctor() {
   say "forges:"
   for f in "$TOKEN_DIR"/*.token; do [ -e "$f" ] && say "  $(basename "$f" .token): token present"; done
   say "image:"
-  "$MSB" images 2>/dev/null | grep -q "$IMAGE" && say "  $IMAGE present" || say "  $IMAGE missing"
+  local images_out
+  images_out="$("$MSB" images 2>/dev/null || true)"
+  printf '%s\n' "$images_out" | grep -Fq "$IMAGE" && say "  $IMAGE present" || say "  $IMAGE missing"
   exit "$rc"
 }
 

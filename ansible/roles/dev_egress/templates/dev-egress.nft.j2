@@ -6,46 +6,36 @@ table inet dev_egress {
     # Priority -50 runs before UFW OUTPUT (priority 0).
     type filter hook output priority -50; policy accept;
 
-    # Admit replies to inbound LAN connections (e.g. Paseo clients) without allowing new outbound SYN.
+    # Admit replies to inbound connections without allowing new outbound SYN.
     meta skuid { {{ dev_egress_uids }} } ct state established,related accept
 
 {% if dev_egress_resolver_addresses | length > 0 %}
-{% for resolver in dev_egress_resolver_addresses %}
+{% for resolver in dev_egress_resolver_addresses | unique %}
     meta skuid { {{ dev_egress_uids }} } ip daddr {{ resolver }} udp dport 53 accept
     meta skuid { {{ dev_egress_uids }} } ip daddr {{ resolver }} tcp dport 53 accept
 {% endfor %}
 {% endif %}
+    # Block DNS queries to undeclared resolvers.
+    meta skuid { {{ dev_egress_uids }} } meta l4proto { tcp, udp } th dport 53 counter drop
 
-{% if dev_egress_loopback_allowed_ports | length > 0 %}
-    meta skuid { {{ dev_egress_uids }} } ip daddr 127.0.0.0/8 tcp dport != { {{ dev_egress_loopback_allowed_ports | join(', ') }} } \
+{% set allowed_tcp = dev_egress_loopback_allowed_ports | map('string') | unique | list %}
+{% set allowed_udp = dev_egress_loopback_allowed_udp_ports | map('string') | unique | list %}
+    # Filter all local/loopback traffic (127.0.0.0/8, ::1, and host's own IPs via oifname "lo").
+{% if allowed_tcp | length > 0 %}
+    meta skuid { {{ dev_egress_uids }} } oifname "lo" tcp dport != { {{ allowed_tcp | join(', ') }} } \
       limit rate {{ dev_egress_log_rate }} burst {{ dev_egress_log_burst }} packets log prefix "{{ dev_egress_log_prefix }}"
-    meta skuid { {{ dev_egress_uids }} } ip daddr 127.0.0.0/8 tcp dport != { {{ dev_egress_loopback_allowed_ports | join(', ') }} } counter drop
-    meta skuid { {{ dev_egress_uids }} } ip6 daddr ::1 tcp dport != { {{ dev_egress_loopback_allowed_ports | join(', ') }} } \
-      limit rate {{ dev_egress_log_rate }} burst {{ dev_egress_log_burst }} packets log prefix "{{ dev_egress_log_prefix }}"
-    meta skuid { {{ dev_egress_uids }} } ip6 daddr ::1 tcp dport != { {{ dev_egress_loopback_allowed_ports | join(', ') }} } counter drop
+    meta skuid { {{ dev_egress_uids }} } oifname "lo" tcp dport != { {{ allowed_tcp | join(', ') }} } counter drop
 {% else %}
-    meta skuid { {{ dev_egress_uids }} } ip daddr 127.0.0.0/8 meta l4proto tcp \
-      limit rate {{ dev_egress_log_rate }} burst {{ dev_egress_log_burst }} packets log prefix "{{ dev_egress_log_prefix }}"
-    meta skuid { {{ dev_egress_uids }} } ip daddr 127.0.0.0/8 meta l4proto tcp counter drop
-    meta skuid { {{ dev_egress_uids }} } ip6 daddr ::1 meta l4proto tcp \
-      limit rate {{ dev_egress_log_rate }} burst {{ dev_egress_log_burst }} packets log prefix "{{ dev_egress_log_prefix }}"
-    meta skuid { {{ dev_egress_uids }} } ip6 daddr ::1 meta l4proto tcp counter drop
+    meta skuid { {{ dev_egress_uids }} } oifname "lo" meta l4proto tcp counter drop
 {% endif %}
-{% if dev_egress_loopback_allowed_udp_ports | length > 0 %}
-    meta skuid { {{ dev_egress_uids }} } ip daddr 127.0.0.0/8 udp dport != { {{ dev_egress_loopback_allowed_udp_ports | join(', ') }} } \
+{% if allowed_udp | length > 0 %}
+    meta skuid { {{ dev_egress_uids }} } oifname "lo" udp dport != { {{ allowed_udp | join(', ') }} } \
       limit rate {{ dev_egress_log_rate }} burst {{ dev_egress_log_burst }} packets log prefix "{{ dev_egress_log_prefix }}"
-    meta skuid { {{ dev_egress_uids }} } ip daddr 127.0.0.0/8 udp dport != { {{ dev_egress_loopback_allowed_udp_ports | join(', ') }} } counter drop
-    meta skuid { {{ dev_egress_uids }} } ip6 daddr ::1 udp dport != { {{ dev_egress_loopback_allowed_udp_ports | join(', ') }} } \
-      limit rate {{ dev_egress_log_rate }} burst {{ dev_egress_log_burst }} packets log prefix "{{ dev_egress_log_prefix }}"
-    meta skuid { {{ dev_egress_uids }} } ip6 daddr ::1 udp dport != { {{ dev_egress_loopback_allowed_udp_ports | join(', ') }} } counter drop
+    meta skuid { {{ dev_egress_uids }} } oifname "lo" udp dport != { {{ allowed_udp | join(', ') }} } counter drop
 {% else %}
-    meta skuid { {{ dev_egress_uids }} } ip daddr 127.0.0.0/8 meta l4proto udp \
-      limit rate {{ dev_egress_log_rate }} burst {{ dev_egress_log_burst }} packets log prefix "{{ dev_egress_log_prefix }}"
-    meta skuid { {{ dev_egress_uids }} } ip daddr 127.0.0.0/8 meta l4proto udp counter drop
-    meta skuid { {{ dev_egress_uids }} } ip6 daddr ::1 meta l4proto udp \
-      limit rate {{ dev_egress_log_rate }} burst {{ dev_egress_log_burst }} packets log prefix "{{ dev_egress_log_prefix }}"
-    meta skuid { {{ dev_egress_uids }} } ip6 daddr ::1 meta l4proto udp counter drop
+    meta skuid { {{ dev_egress_uids }} } oifname "lo" meta l4proto udp counter drop
 {% endif %}
+    meta skuid { {{ dev_egress_uids }} } oifname "lo" meta l4proto != { tcp, udp } counter drop
 
 {% for range in dev_egress_internal_ranges %}
     meta skuid { {{ dev_egress_uids }} } ip daddr {{ range }} \
@@ -53,6 +43,8 @@ table inet dev_egress {
     meta skuid { {{ dev_egress_uids }} } ip daddr {{ range }} counter drop
 {% endfor %}
 {% for range in dev_egress_internal_ranges6 %}
+    meta skuid { {{ dev_egress_uids }} } ip6 daddr {{ range }} \
+      limit rate {{ dev_egress_log_rate }} burst {{ dev_egress_log_burst }} packets log prefix "{{ dev_egress_log_prefix }}"
     meta skuid { {{ dev_egress_uids }} } ip6 daddr {{ range }} counter drop
 {% endfor %}
   }

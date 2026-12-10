@@ -19,10 +19,10 @@ NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
-ReadWritePaths=/run/sshd /run/{{ git_broker_service_name }} {{ git_broker_home }}
+ReadWritePaths=/run/sshd /run/{{ git_broker_service_name }}
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
-# CAP_AUDIT_WRITE: sshd's own session records are dropped silently without it.
-CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_CHOWN CAP_DAC_OVERRIDE CAP_SYS_CHROOT CAP_AUDIT_WRITE
+# CAP_AUDIT_WRITE keeps sshd session records; CAP_KILL cleans up privsep children.
+CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_CHOWN CAP_DAC_OVERRIDE CAP_SYS_CHROOT CAP_AUDIT_WRITE CAP_KILL
 
 [Install]
 WantedBy=multi-user.target

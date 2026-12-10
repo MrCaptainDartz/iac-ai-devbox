@@ -28,6 +28,7 @@
       Every forge needs a lowercase name, a host, a pinned host key and the path of the account key
       that reaches it: that key is a secret, kept outside the repository, and the play does not
       generate one — a key the forge has never seen would fail at the first push.
+  when: git_broker_enabled | default(false)
 
 - name: Assert a declared LFS base is an https URL
   ansible.builtin.assert:
@@ -39,6 +40,7 @@
   loop: "{{ git_broker_forges }}"
   loop_control:
     label: "{{ item.name }}"
+  when: git_broker_enabled | default(false)
 
 - name: Assert every declared forge key is readable
   ansible.builtin.assert:
@@ -50,6 +52,7 @@
   loop: "{{ git_broker_forges }}"
   loop_control:
     label: "{{ item.name }}"
+  when: git_broker_enabled | default(false)
 
 - name: Create the trust zone account for the broker
   ansible.builtin.user:
@@ -223,9 +226,9 @@
   ansible.builtin.file:
     path: "{{ git_broker_sessions_dir }}"
     state: directory
-    owner: "{{ git_broker_user }}"
-    group: "{{ git_broker_user }}"
-    mode: '0755'
+    owner: root
+    group: root
+    mode: '0700'
   when: git_broker_enabled | default(false)
 
 # sshd's privilege separation directory: shared with the distribution's sshd, so it survives teardown.
@@ -279,6 +282,7 @@
   register: git_broker_bare_session
   changed_when: false
   failed_when: git_broker_bare_session.rc | default(0) == 0
+  when: git_broker_enabled | default(false)
 
 - name: Check that the relay refuses an undeclared forge
   ansible.builtin.command:
@@ -288,6 +292,7 @@
   failed_when: >-
     git_broker_bad_forge.rc | default(0) == 0
     or 'refused' not in (git_broker_bad_forge.stderr | default(''))
+  when: git_broker_enabled | default(false)
 
 - name: Check that a session key cannot reach another repository
   ansible.builtin.command:
@@ -299,3 +304,4 @@
   failed_when: >-
     git_broker_other_repo.rc | default(0) == 0
     or 'refused' not in (git_broker_other_repo.stderr | default(''))
+  when: git_broker_enabled | default(false)

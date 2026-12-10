@@ -1,5 +1,6 @@
-# macOS noise
+# macOS noise & backups
 .DS_Store
+*.bak
 
 # Local .terraform directories
 .terraform/
@@ -62,5 +63,3 @@ __pycache__/
 # The deployment's own PKI: the forge's internal root CA is delivered here, not committed.
 ansible/files/*.pem
 ansible/files/*.crt
-# Local runtime artefacts (Paseo daemon password, etc.): never committed.
-output/

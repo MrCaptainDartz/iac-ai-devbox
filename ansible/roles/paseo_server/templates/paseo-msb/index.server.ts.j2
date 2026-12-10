@@ -1,11 +1,12 @@
 import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { createConnection } from "node:net";
 import { basename, dirname, resolve } from "node:path";
 import { promisify } from "node:util";
 import { defineAgentTool, type PluginLaunchWrap, type PluginServerContext } from "@getpaseo/plugin/server";
 import { z } from "zod";
+import { deleteProjectRpc, importProjectRpc, listProjectsRpc, syncProjectsRpc } from "./shared/projects";
 
 const execFileAsync = promisify(execFile);
 
@@ -13,16 +14,17 @@ const SANDBOX_USER = {{ sandbox_user_name | to_json }};
 const HELPER_BIN = {{ devbox_workspace_helper | default('/usr/local/bin/devbox-workspace') | to_json }};
 const WRAP_BIN = {{ paseo_server_wrap_binary | to_json }};
 const IMPORT_BIN = "/usr/local/bin/devbox-import";
-const PASEO_BIN = {{ (paseo_server_node_root ~ '/bin/paseo') | to_json }};
+const PASEO_BIN = {{ paseo_server_bin | to_json }};
 const SSH_HOST = {{ devbox_workspace_ssh_host | default('127.0.0.1') | to_json }};
 const PROJECTS_ROOT = resolve({{ paseo_server_repos_root | to_json }});
-const PM_ROOT = resolve({{ paseo_server_pm_root | to_json }});
+const BOT_ROOT = resolve({{ paseo_server_bot_root | to_json }});
 const WORK_ROOT = resolve({{ devbox_workspace_root | default('/home/' ~ sandbox_user_name ~ '/work') | to_json }});
 const STATE_FILE = resolve({{ (paseo_server_user_home ~ '/.paseo/msb-workspaces.json') | to_json }});
 const FORGES_FILE = resolve({{ (paseo_server_config_dir ~ '/forges.json') | to_json }});
 const REPO_RE = /^([A-Za-z0-9][A-Za-z0-9._-]*\/[A-Za-z0-9][A-Za-z0-9._-]*)$/;
+const PROJECT_ID_RE = /^[a-z0-9][a-z0-9-]{0,31}\/[A-Za-z0-9][A-Za-z0-9._-]*\/[A-Za-z0-9][A-Za-z0-9._-]*$/;
 
-type SandboxMode = "code" | "pm";
+type SandboxMode = "worker" | "bot";
 interface DeclaredForge { name: string; host: string; port: number; }
 interface SandboxRecord {
   instance: string;
@@ -34,10 +36,12 @@ interface SandboxRecord {
   repo: string;
   url?: string;
   branch: string;
+  state?: string;
   createdAt: string;
 }
 type StateMap = Record<string, SandboxRecord>;
 interface ProjectEntry { projectId?: string; id?: string; rootPath?: string; path?: string; cwd?: string; }
+interface SyncResult { project: string; ok: boolean; sha?: string; error?: string; }
 
 function readJsonFile<T>(path: string, fallback: T): T {
   try {
@@ -161,6 +165,7 @@ function isTcpReachable(port: number, timeoutMs = 400): Promise<boolean> {
 }
 
 async function refreshSandboxState(): Promise<StateMap> {
+  const startedAt = Date.now();
   try {
     const list = JSON.parse(await runHelper(["ls", "--json"], 10_000)) as Array<
       Partial<SandboxRecord> & { instance: string; port: number; projectRoot: string; forge: string; repo: string; branch: string; created?: string }
@@ -170,7 +175,7 @@ async function refreshSandboxState(): Promise<StateMap> {
       if (!item.projectRoot) continue;
       next[item.projectRoot] = {
         instance: item.instance,
-        mode: item.mode === "pm" || item.projectRoot.includes("/_pm/") ? "pm" : "code",
+        mode: item.mode === "bot" || item.projectRoot.includes("/_bot/") ? "bot" : "worker",
         port: item.port,
         projectRoot: item.projectRoot,
         sessionsDir: item.sessionsDir ?? `${dirname(item.projectRoot)}/.devbox/sessions`,
@@ -178,8 +183,15 @@ async function refreshSandboxState(): Promise<StateMap> {
         repo: item.repo,
         ...(item.url ? { url: item.url } : {}),
         branch: item.branch,
+        ...(item.state ? { state: item.state } : {}),
         createdAt: item.created ?? new Date().toISOString(),
       };
+    }
+    // Preserve any sandbox created concurrently while `ls --json` was in flight.
+    for (const [key, existing] of Object.entries(readState())) {
+      if (!next[key] && Date.parse(existing.createdAt) >= startedAt - 2_000) {
+        next[key] = existing;
+      }
     }
     writeState(next);
     return next;
@@ -207,21 +219,20 @@ function requireSandboxOrThrow(record: SandboxRecord | null, cwd: string | null 
 }
 
 async function ensureSandboxRunning(record: SandboxRecord): Promise<SandboxRecord> {
-  if (await isTcpReachable(record.port)) return record;
-  const parsed = JSON.parse(await runHelper(["resume", record.instance], 25_000)) as { connection?: { port?: number }; port?: number };
-  const port = parsed.connection?.port ?? parsed.port ?? record.port;
-  if (port !== record.port) {
-    const state = readState();
-    const updated: SandboxRecord = { ...record, port };
-    state[record.projectRoot] = updated;
-    writeState(state);
-    return updated;
-  }
-  return record;
+  // Check actual msb VM state as well as TCP: `msb ssh serve` stays listening even when the VM is stopped.
+  const fresh = (await refreshSandboxState())[record.projectRoot] ?? record;
+  if (fresh.state === "running" && (await isTcpReachable(fresh.port))) return fresh;
+  const parsed = JSON.parse(await runHelper(["resume", fresh.instance], 25_000)) as { connection?: { port?: number }; port?: number };
+  const port = parsed.connection?.port ?? parsed.port ?? fresh.port;
+  const updated: SandboxRecord = { ...fresh, port, state: "running" };
+  const state = readState();
+  state[fresh.projectRoot] = updated;
+  writeState(state);
+  return updated;
 }
 
-const buildWrap = (kind: "agent" | "terminal" | "command", record: SandboxRecord, cwd: string): PluginLaunchWrap =>
-  [WRAP_BIN, kind, record.mode, record.instance, String(record.port), cwd, record.sessionsDir || "-"];
+const buildWrap = (kind: "agent" | "terminal" | "command", record: SandboxRecord, cwd: string, disableAskQuestions = false): PluginLaunchWrap =>
+  [WRAP_BIN, kind, disableAskQuestions ? `${record.mode}+noask` : record.mode, record.instance, String(record.port), cwd, record.sessionsDir || "-"];
 
 const sandboxMeta = (record: SandboxRecord) => ({
   mode: record.mode,
@@ -264,30 +275,111 @@ async function ensureProjectId(
   }
 }
 
+function listSubdirs(dir: string): string[] {
+  try {
+    return readdirSync(dir, { withFileTypes: true })
+      .filter((d) => d.isDirectory() && !d.name.startsWith("."))
+      .map((d) => d.name)
+      .sort();
+  } catch {
+    return [];
+  }
+}
+
+async function listImportedProjects() {
+  const projects: Array<{ id: string; forge: string; repo: string; path: string; branch: string; sha: string }> = [];
+  for (const forge of listSubdirs(PROJECTS_ROOT)) {
+    for (const owner of listSubdirs(resolve(PROJECTS_ROOT, forge))) {
+      for (const name of listSubdirs(resolve(PROJECTS_ROOT, forge, owner))) {
+        const path = resolve(PROJECTS_ROOT, forge, owner, name);
+        if (!existsSync(resolve(path, ".git"))) continue;
+        const [branch, sha] = await Promise.all([
+          safeHostGit(path, ["rev-parse", "--abbrev-ref", "HEAD"]).catch(() => ""),
+          safeHostGit(path, ["rev-parse", "--short", "HEAD"]).catch(() => ""),
+        ]);
+        projects.push({ id: `${forge}/${owner}/${name}`, forge, repo: `${owner}/${name}`, path, branch, sha });
+      }
+    }
+  }
+  return projects;
+}
+
+async function runImport(
+  input: { forge?: string; repo?: string; url?: string },
+  paseo: { projects: { list: () => Promise<unknown> } },
+): Promise<{ path: string; projectId: string | null }> {
+  const args = input.url
+    ? ["--url", input.url, ...(input.repo ? ["--repo", input.repo] : [])]
+    : input.forge && input.repo
+      ? ["--forge", input.forge, "--repo", input.repo]
+      : null;
+  if (!args) throw new Error("Provide { url } or { forge, repo }.");
+  const { stdout } = await execFileAsync(IMPORT_BIN, args, { timeout: 60_000, maxBuffer: 2 * 1024 * 1024 });
+  const destPath = stdout.trim().split("\n").pop()?.trim() ?? "";
+  const projectId = destPath ? await ensureProjectId(paseo, destPath) : undefined;
+  return { path: destPath, projectId: projectId ?? null };
+}
+
+async function runSync(project?: string): Promise<SyncResult[]> {
+  const args = ["--sync", ...(project ? [project] : []), "--json"];
+  try {
+    const { stdout } = await execFileAsync(IMPORT_BIN, args, { timeout: 180_000, maxBuffer: 4 * 1024 * 1024 });
+    return JSON.parse(stdout || "[]") as SyncResult[];
+  } catch (err) {
+    const stdout = (err as { stdout?: string } | null)?.stdout?.trim() ?? "";
+    if (stdout.startsWith("[")) return JSON.parse(stdout) as SyncResult[];
+    throw err;
+  }
+}
+
+async function findPaseoProjectIdByPath(targetPath: string): Promise<string | null> {
+  const target = resolve(targetPath);
+  try {
+    const { stdout } = await execFileAsync(PASEO_BIN, ["project", "ls", "--json"], { timeout: 10_000 });
+    const raw = JSON.parse(stdout || "[]") as unknown;
+    const list: ProjectEntry[] = Array.isArray(raw)
+      ? (raw as ProjectEntry[])
+      : ((raw as { projects?: ProjectEntry[]; entries?: ProjectEntry[] } | null)?.projects ??
+         (raw as { projects?: ProjectEntry[]; entries?: ProjectEntry[] } | null)?.entries ??
+         []);
+    const match = list.find((p) => {
+      const candidate = p.path ?? p.rootPath ?? p.cwd;
+      return candidate ? resolve(candidate) === target : false;
+    });
+    return match?.projectId ?? match?.id ?? null;
+  } catch {
+    return null;
+  }
+}
+
+async function runDeleteProject(
+  project: string,
+): Promise<{ deleted: string; projectId: string | null }> {
+  const target = resolve(PROJECTS_ROOT, project);
+  if (!isInside(target, PROJECTS_ROOT)) throw new Error(`Invalid project path: ${project}`);
+  const projectId = await findPaseoProjectIdByPath(target);
+  if (projectId) {
+    await execFileAsync(PASEO_BIN, ["project", "delete", projectId, "--json"], { timeout: 45_000 });
+  }
+  await execFileAsync(IMPORT_BIN, ["--delete", project], { timeout: 30_000 });
+  return { deleted: project, projectId };
+}
+
 const importProjectTool = defineAgentTool({
   name: "devbox_import_project",
   title: "Import Devbox Project",
-  description: `Import a declared forge repo (forge + repo) or public HTTPS repo (url) into ${PROJECTS_ROOT} and register it in Paseo.`,
+  description: `Import a declared forge repo (forge + repo) or public HTTPS repo (url) into ${PROJECTS_ROOT}/<forge>/<owner>/<name> and register it in Paseo.`,
   input: z.object({
     forge: z.string().regex(/^[a-z0-9][a-z0-9-]{0,31}$/).optional(),
     repo: z.string().regex(REPO_RE).optional(),
     url: z.string().regex(/^https:\/\/[A-Za-z0-9._:/-]+$/).optional(),
   }),
   async execute(input, { paseo }) {
-    const args = input.url
-      ? ["--url", input.url, ...(input.repo ? ["--repo", input.repo] : [])]
-      : input.forge && input.repo
-        ? ["--forge", input.forge, "--repo", input.repo]
-        : null;
-    if (!args) return { isError: true, text: "Provide { url } or { forge, repo }." };
-
     try {
-      const { stdout } = await execFileAsync(IMPORT_BIN, args, { timeout: 60_000, maxBuffer: 2 * 1024 * 1024 });
-      const destPath = stdout.trim().split("\n").pop()?.trim() ?? "";
-      const projectId = destPath ? await ensureProjectId(paseo, destPath) : undefined;
+      const { path, projectId } = await runImport(input, paseo);
       return {
-        text: `Imported project at ${destPath}${projectId ? ` (projectId=${projectId})` : ""}.`,
-        structuredContent: { path: destPath, projectId: projectId ?? null },
+        text: `Imported project at ${path}${projectId ? ` (projectId=${projectId})` : ""}.`,
+        structuredContent: { path, projectId },
       };
     } catch (err) {
       return { isError: true, text: `devbox-import failed: ${err instanceof Error ? err.message : String(err)}` };
@@ -295,9 +387,97 @@ const importProjectTool = defineAgentTool({
   },
 });
 
+const syncProjectsTool = defineAgentTool({
+  name: "devbox_sync_projects",
+  title: "Sync Devbox Projects",
+  description: "Refresh read-only /projects mirrors from their forge (pass { project: 'forge/owner/name' } for one repo, or {} for all).",
+  input: z.object({
+    project: z.string().regex(PROJECT_ID_RE).optional(),
+  }),
+  async execute(input) {
+    try {
+      const results = await runSync(input.project);
+      const summary = results.length
+        ? results.map((r) => (r.ok ? `${r.project}: ok (${r.sha ?? ""})` : `${r.project}: ERROR ${r.error ?? "failed"}`)).join("\n")
+        : "No imported projects found.";
+      return {
+        isError: results.some((r) => !r.ok),
+        text: summary,
+        structuredContent: { results },
+      };
+    } catch (err) {
+      return { isError: true, text: `devbox-sync failed: ${err instanceof Error ? err.message : String(err)}` };
+    }
+  },
+});
+
+const createWorkspaceTool = defineAgentTool({
+  name: "devbox_create_workspace",
+  title: "Create Devbox MicroVM Workspace",
+  description:
+    "Create a new isolated microVM workspace (standalone git clone + Docker, no Paseo control) for an imported project ('forge/owner/name'). Only non-bot profiles (currently 'worker') are allowed; Bot workspaces can only be created by the human operator from the UI.",
+  input: z.object({
+    project: z.string().regex(PROJECT_ID_RE).describe("Imported project id matching /projects/<forge>/<owner>/<name> (e.g. 'forgejo/Owner/repo')."),
+    profile: z.enum(["worker"]).optional().default("worker").describe("Sandbox profile to launch (bots cannot create 'bot' workspaces)."),
+    branch: z.string().trim().min(1).max(120).optional().describe("New Git branch name for this workspace."),
+    baseBranch: z.string().trim().min(1).max(120).optional().describe("Base branch, tag, or commit ref from the mirrored repo."),
+    title: z.string().trim().min(1).max(120).optional().describe("Optional workspace title in Paseo."),
+  }),
+  async execute(input, { paseo }) {
+    try {
+      const sourcePath = resolve(PROJECTS_ROOT, input.project);
+      if (!isInside(sourcePath, PROJECTS_ROOT) || !existsSync(resolve(sourcePath, ".git"))) {
+        const available = (await listImportedProjects()).map((p) => p.id);
+        return {
+          isError: true,
+          text: `Imported project '${input.project}' not found under ${PROJECTS_ROOT}. Available projects: ${available.length ? available.join(", ") : "(none — call devbox_import_project first)"}.`,
+        };
+      }
+      const profile = input.profile ?? "worker";
+      const ws = await paseo.workspaces.create({
+        source: {
+          kind: "worktree",
+          cwd: sourcePath,
+          ...(input.branch ? { branchName: input.branch } : {}),
+          ...(input.baseBranch ? { baseBranch: input.baseBranch } : {}),
+        },
+        ...(input.title ? { title: input.title } : {}),
+        metadata: { "paseo-msb.profile": profile },
+      });
+      const meta = (ws.metadata?.["paseo-msb"] as { instance?: string; branch?: string; repo?: string } | undefined) ?? {};
+      const result = {
+        workspaceId: ws.id,
+        projectId: ws.projectId,
+        directory: ws.directory,
+        title: ws.name,
+        mode: profile,
+        instance: meta.instance ?? null,
+        branch: meta.branch ?? input.branch ?? null,
+        repo: meta.repo ?? null,
+      };
+      return {
+        text: `Created isolated ${profile} microVM workspace ${ws.id} (branch=${result.branch ?? "auto"}, directory=${ws.directory ?? "?"}). Launch an agent inside it with create_agent({ workspaceId: "${ws.id}", provider: "pi/devbox/fast-cloud", initialPrompt: "..." }).`,
+        structuredContent: result,
+      };
+    } catch (err) {
+      return { isError: true, text: `devbox_create_workspace failed: ${err instanceof Error ? err.message : String(err)}` };
+    }
+  },
+});
+
 export default function contribute(server: PluginServerContext) {
   const disposers: Array<() => void> = [];
   void refreshSandboxState();
+
+  disposers.push(
+    server.handle(listProjectsRpc, async () => ({
+      forges: readForges().map((f) => f.name),
+      projects: await listImportedProjects(),
+    })),
+    server.handle(importProjectRpc, async (input, { paseo }) => runImport(input, paseo)),
+    server.handle(syncProjectsRpc, async (input) => ({ results: await runSync(input.project) })),
+    server.handle(deleteProjectRpc, async (input) => runDeleteProject(input.project)),
+  );
 
   disposers.push(
     server.addHook("workspace.create.before", async ({ request }, { paseo }) => {
@@ -333,20 +513,20 @@ export default function contribute(server: PluginServerContext) {
       const parentSandbox = await resolveSandbox(sourcePath);
       const rawProfile = request.metadata?.["paseo-msb.profile"];
       const effectiveMode: SandboxMode =
-        rawProfile === "pm" || rawProfile === "code"
+        rawProfile === "bot" || rawProfile === "worker"
           ? rawProfile
-          : isInside(sourcePath, PM_ROOT) || parentSandbox?.mode === "pm"
-            ? "pm"
-            : isInside(sourcePath, PROJECTS_ROOT) || parentSandbox?.mode === "code"
-              ? "code"
-              : (() => { throw new Error(`[paseo-msb] Refused workspace creation for '${sourcePath}': must be under ${PROJECTS_ROOT} or ${PM_ROOT}.`); })();
+          : isInside(sourcePath, BOT_ROOT) || parentSandbox?.mode === "bot"
+            ? "bot"
+            : isInside(sourcePath, PROJECTS_ROOT) || parentSandbox?.mode === "worker"
+              ? "worker"
+              : (() => { throw new Error(`[paseo-msb] Refused workspace creation for '${sourcePath}': must be under ${PROJECTS_ROOT} or ${BOT_ROOT}.`); })();
 
-      // Enforce approved roots and prevent a PM sandbox from acting as a host-side git source.
-      if (effectiveMode === "code" && !isInside(sourcePath, PROJECTS_ROOT) && parentSandbox?.mode !== "code") {
-        throw new Error(`[paseo-msb] Refused Code microVM for '${sourcePath}': must be under ${PROJECTS_ROOT}.`);
+      // Enforce approved roots and prevent a bot sandbox from acting as a host-side git source.
+      if (effectiveMode === "worker" && !isInside(sourcePath, PROJECTS_ROOT) && parentSandbox?.mode !== "worker") {
+        throw new Error(`[paseo-msb] Refused Worker microVM for '${sourcePath}': must be under ${PROJECTS_ROOT}.`);
       }
-      if (effectiveMode === "pm" && !isInside(sourcePath, PM_ROOT) && !isInside(sourcePath, PROJECTS_ROOT) && !parentSandbox) {
-        throw new Error(`[paseo-msb] Refused PM microVM for '${sourcePath}': must be under ${PM_ROOT} or ${PROJECTS_ROOT}.`);
+      if (effectiveMode === "bot" && !isInside(sourcePath, BOT_ROOT) && !isInside(sourcePath, PROJECTS_ROOT) && !parentSandbox) {
+        throw new Error(`[paseo-msb] Refused Bot microVM for '${sourcePath}': must be under ${BOT_ROOT} or ${PROJECTS_ROOT}.`);
       }
 
       if (!parentSandbox) projectId = await ensureProjectId(paseo, sourcePath, projectId);
@@ -355,16 +535,16 @@ export default function contribute(server: PluginServerContext) {
       let helperArgs: string[];
       let recordForge: string, recordRepo: string, recordBranch: string, recordUrl = "";
 
-      if (effectiveMode === "pm") {
+      if (effectiveMode === "bot") {
         recordForge = "none";
-        recordRepo = `_pm/${sanitizeSlug(basename(sourcePath), "pm")}`;
-        recordBranch = sanitizeBranch(requestedBranch ?? request.title, `pm-${instance}`);
-        helperArgs = ["create", "--mode", "pm", "--repo", recordRepo, "--branch", recordBranch, "--instance", instance];
+        recordRepo = `_bot/${sanitizeSlug(basename(sourcePath), "bot")}`;
+        recordBranch = sanitizeBranch(requestedBranch ?? request.title, `bot-${instance}`);
+        helperArgs = ["create", "--mode", "bot", "--repo", recordRepo, "--branch", recordBranch, "--instance", instance];
       } else {
         let parsedOrigin: { forge: string; repo?: string; url?: string; label: string };
         let sha = "";
 
-        if (parentSandbox?.mode === "code") {
+        if (parentSandbox?.mode === "worker") {
           if (parentSandbox.forge === "public") {
             if (!parentSandbox.url) throw new Error(`[paseo-msb] Missing recorded URL for public sandbox '${parentSandbox.instance}'.`);
             parsedOrigin = { forge: "public", url: parentSandbox.url, label: parentSandbox.repo };
@@ -373,10 +553,28 @@ export default function contribute(server: PluginServerContext) {
           }
         } else {
           if (!existsSync(resolve(sourcePath, ".git"))) {
-            throw new Error(`[paseo-msb] Code profile requires a Git repository in ${sourcePath}.`);
+            throw new Error(`[paseo-msb] Worker profile requires a Git repository in ${sourcePath}.`);
           }
-          parsedOrigin = parseRepoOrigin(await safeHostGit(sourcePath, ["remote", "get-url", "origin"]), readForges());
-          if (requestedRef) sha = await safeHostGit(sourcePath, ["rev-parse", `${requestedRef}^{commit}`]).catch(() => "");
+          // Scope forge matching to the top-level directory under PROJECTS_ROOT so /projects/public/* can never be promoted to a declared forge.
+          const projectForgeDir = sourcePath.slice(PROJECTS_ROOT.length + 1).split("/")[0] ?? "";
+          const allowedForges = projectForgeDir === "public"
+            ? []
+            : readForges().filter((f) => f.name === projectForgeDir);
+          parsedOrigin = parseRepoOrigin(await safeHostGit(sourcePath, ["remote", "get-url", "origin"]), allowedForges);
+          if (requestedRef) {
+            try {
+              sha = await safeHostGit(sourcePath, ["rev-parse", "--verify", "--end-of-options", `${requestedRef}^{commit}`]);
+            } catch {
+              if (!requestedRef.startsWith("origin/") && !requestedRef.startsWith("refs/")) {
+                sha = await safeHostGit(sourcePath, ["rev-parse", "--verify", "--end-of-options", `refs/remotes/origin/${requestedRef}^{commit}`]).catch(() => "");
+              }
+              if (!sha) {
+                throw new Error(
+                  `[paseo-msb] Unknown base ref '${requestedRef}' in ${sourcePath}. Run Sync (devbox_sync_projects) first if it was pushed recently.`,
+                );
+              }
+            }
+          }
         }
 
         recordForge = parsedOrigin.forge;
@@ -384,7 +582,7 @@ export default function contribute(server: PluginServerContext) {
         recordUrl = parsedOrigin.url ?? "";
         recordBranch = sanitizeBranch(requestedBranch ?? request.title, `task-${instance}`);
         helperArgs = [
-          "create", "--mode", "code", "--forge", parsedOrigin.forge,
+          "create", "--mode", "worker", "--forge", parsedOrigin.forge,
           "--branch", recordBranch, "--instance", instance,
           ...(parsedOrigin.repo ? ["--repo", parsedOrigin.repo] : parsedOrigin.url ? ["--url", parsedOrigin.url] : []),
           ...(sha && /^[0-9a-f]{7,40}$/.test(sha) ? ["--sha", sha] : []),
@@ -411,43 +609,69 @@ export default function contribute(server: PluginServerContext) {
       state[record.projectRoot] = record;
       writeState(state);
 
+      // Preserve explicit title or requested branch, otherwise let Paseo auto-title from the first prompt.
+      const resolvedTitle = request.title ?? (requestedBranch ? recordBranch : undefined);
       return {
         ...request,
         source: { kind: "directory" as const, path: record.projectRoot, ...(projectId ? { projectId } : {}) },
-        title: request.title ?? recordBranch,
+        ...(resolvedTitle ? { title: resolvedTitle } : {}),
         metadata: { ...(request.metadata ?? {}), "paseo-msb": sandboxMeta(record) },
       };
     }),
   );
 
   disposers.push(
+    server.addHook("worktree.create.before", async () => {
+      throw new Error(
+        "[paseo-msb] Host Git worktrees are disabled. Bots must use devbox_create_workspace({ project: 'forge/owner/name', branch, title }) to create an isolated microVM workspace.",
+      );
+    }),
+  );
+
+  disposers.push(
     server.addHook("agent.open.before", async ({ request }) => {
       const live = await ensureSandboxRunning(requireSandboxOrThrow(await resolveSandbox(request.cwd), request.cwd, "agent.open"));
-      const wrap = buildWrap("agent", live, request.cwd);
-      if (live.mode !== "pm") return { ...request, wrap };
+      const isChildAgent = Boolean(request.labels["paseo.parent-server-id"] || request.labels["paseo.parent-agent-id"]);
+      if (live.mode === "bot" && isChildAgent) {
+        throw new Error(
+          "[paseo-msb] Bots cannot spawn agents inside a Bot microVM (Bot workspaces are UI-only). Call devbox_create_workspace first, then create_agent with that workspaceId.",
+        );
+      }
+      // Ask-user extension is enabled by default for operator sessions, and always disabled for bot-spawned agents (or when toggled off in the UI).
+      const disableAskQuestions = isChildAgent || request.metadata?.["paseo-msb.askQuestions"] === false;
+      const wrap = buildWrap("agent", live, request.cwd, disableAskQuestions);
+      if (live.mode !== "bot") return { ...request, wrap };
       return {
         ...request,
         wrap,
-        tools: [...(request.tools ?? []), importProjectTool],
+        tools: [...(request.tools ?? []), importProjectTool, syncProjectsTool, createWorkspaceTool],
         appendSystemPrompt: [
           ...(request.appendSystemPrompt ?? []),
-          `Isolated PM orchestrator microVM: use Paseo MCP tools + devbox_import_project (imports into ${PROJECTS_ROOT}) and /pm-memory for persistent AGENTS.md/notes. Workspaces under ${PROJECTS_ROOT} automatically run in isolated code microVMs.`,
+          [
+            "Isolated bot microVM: all imported repositories are mounted read-only at /projects/<forge>/<owner>/<name>. Keep your own persistent notes/AGENTS.md in /workspace.",
+            `Use devbox_sync_projects to refresh /projects mirrors and devbox_import_project to add repos into ${PROJECTS_ROOT}/<forge>/<owner>/<name>.`,
+            "To delegate coding work, call devbox_create_workspace({ project: '<forge>/<owner>/<name>', branch, baseBranch, title }) to spin up a new isolated microVM workspace, then call create_agent({ workspaceId, provider: 'pi/devbox/fast-cloud', initialPrompt }) (other models: pi/devbox/deep-cloud, pi/devbox/fast-local, pi/devbox/cyber-local).",
+            "Never spawn subagents in a Bot workspace (Bot microVMs are UI-only).",
+          ].join(" "),
         ],
       };
     }),
   );
 
-  for (const [hook, kind] of [
-    ["terminal.create.before", "terminal"],
-    ["command.run.before", "command"],
-  ] as const) {
-    disposers.push(
-      server.addHook(hook, async ({ request }) => {
-        const live = await ensureSandboxRunning(requireSandboxOrThrow(await resolveSandbox(request.cwd), request.cwd, hook));
-        return { ...request, wrap: buildWrap(kind, live, request.cwd) };
-      }),
-    );
-  }
+  disposers.push(
+    server.addHook("terminal.create.before", async ({ request }) => {
+      const live = await ensureSandboxRunning(requireSandboxOrThrow(await resolveSandbox(request.cwd), request.cwd, "terminal.create.before"));
+      if (live.mode === "bot" && request.source === "agent") {
+        throw new Error("[paseo-msb] Bots cannot open terminals inside a Bot microVM.");
+      }
+      // Keep interactive ask-user enabled for operator terminals/Terminal Pi, disabled for bot-created terminals.
+      return { ...request, wrap: buildWrap("terminal", live, request.cwd, request.source === "agent") };
+    }),
+    server.addHook("command.run.before", async ({ request }) => {
+      const live = await ensureSandboxRunning(requireSandboxOrThrow(await resolveSandbox(request.cwd), request.cwd, "command.run.before"));
+      return { ...request, wrap: buildWrap("command", live, request.cwd) };
+    }),
+  );
 
   disposers.push(
     server.addHook("workspace.archive.after", async ({ workspace }) => {
@@ -467,5 +691,9 @@ export default function contribute(server: PluginServerContext) {
     }),
   );
 
-  return () => { for (const dispose of disposers) dispose(); };
+  return () => {
+    for (const dispose of disposers) {
+      if (typeof dispose === "function") dispose();
+    }
+  };
 }

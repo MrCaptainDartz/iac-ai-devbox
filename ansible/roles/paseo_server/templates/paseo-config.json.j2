@@ -4,7 +4,7 @@
     "relay": {
       "enabled": false
     },
-    "hostnames": {{ (paseo_server_hostnames + [paseo_server_bind, '127.0.0.1', 'localhost', 'host.microsandbox.internal']) | unique | to_json }},
+    "hostnames": {{ (paseo_server_hostnames + ['127.0.0.1', 'localhost', 'host.microsandbox.internal']) | unique | to_json }},
     "tools": {
       "enabled": true,
       "groups": {
@@ -18,6 +18,16 @@
   "features": {
     "webUi": {
       "enabled": true
+    }
+  },
+  "agents": {
+    "providers": {
+      "pi": {
+        "paseoTools": {
+          "enabled": true,
+          "disabledTools": ["create_workspace"]
+        }
+      }
     }
   },
   "pluginsEnabled": true,

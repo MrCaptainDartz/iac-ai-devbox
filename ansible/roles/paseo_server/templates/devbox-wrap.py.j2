@@ -94,7 +94,7 @@ def strip_paseo_entries_from_js(text: str) -> str:
 
 
 def patch_temp_file_bytes(path: str, data: bytes, sandbox_mode: str) -> bytes:
-    if sandbox_mode == "pm":
+    if sandbox_mode == "bot":
         target = f"http://host.microsandbox.internal:{PASEO_PORT}".encode("ascii")
         for host in ("127.0.0.1", "localhost"):
             data = data.replace(f"http://{host}:{PASEO_PORT}".encode("ascii"), target)
@@ -112,12 +112,12 @@ def patch_temp_file_bytes(path: str, data: bytes, sandbox_mode: str) -> bytes:
         except ValueError:
             pass
 
-    # Fail closed if any Paseo MCP endpoint survived stripping in code mode.
+    # Fail closed if any Paseo MCP endpoint survived stripping in worker mode.
     if (
         f":{PASEO_PORT}/mcp/".encode("ascii") in patched
         or f"host.microsandbox.internal:{PASEO_PORT}".encode("ascii") in patched
     ):
-        die(f"refused to mirror unstripped Paseo MCP config ({path}) into code sandbox", 1)
+        die(f"refused to mirror unstripped Paseo MCP config ({path}) into worker sandbox", 1)
     return patched
 
 
@@ -177,18 +177,22 @@ def rewrite_guest_command(mode: str, cmd: str, args: list[str], sessions_dir: st
 
 def main() -> None:
     if len(sys.argv) < 8:
-        die("usage: devbox-wrap <agent|terminal|command> <code|pm> <instance> <port> <cwd> <sessions_dir> <cmd> [args...]", 2)
+        die("usage: devbox-wrap <agent|terminal|command> <worker|bot>[+noask] <instance> <port> <cwd> <sessions_dir> <cmd> [args...]", 2)
 
-    mode, sandbox_mode, _instance, port, cwd, sessions_dir, cmd = sys.argv[1:8]
+    mode, raw_sandbox_mode, _instance, port, cwd, sessions_dir, cmd = sys.argv[1:8]
     args = sys.argv[8:]
-    if mode not in ("agent", "terminal", "command") or sandbox_mode not in ("code", "pm") or not port.isdigit():
-        die(f"invalid arguments: mode={mode} sandbox_mode={sandbox_mode} port={port}", 2)
+    no_ask = raw_sandbox_mode.endswith("+noask")
+    sandbox_mode = raw_sandbox_mode[:-6] if no_ask else raw_sandbox_mode
+    if mode not in ("agent", "terminal", "command") or sandbox_mode not in ("worker", "bot") or not port.isdigit():
+        die(f"invalid arguments: mode={mode} sandbox_mode={raw_sandbox_mode} port={port}", 2)
 
     if mode == "agent":
         sync_temp_paths_to_guest(port, collect_host_temp_paths(args), sandbox_mode)
 
     guest_cmd, guest_args = rewrite_guest_command(mode, cmd, args, sessions_dir)
     env_assigns = [f"{k}={os.environ[k]}" for k in SAFE_ENV_KEYS if os.environ.get(k)]
+    if no_ask:
+        env_assigns.append("DEVBOX_NO_ASK_USER=1")
     remote_argv = (["env", "--"] + env_assigns if env_assigns else []) + [guest_cmd] + guest_args
     remote_shell = f"cd {shlex.quote(cwd)} && exec {' '.join(shlex.quote(t) for t in remote_argv)}"
 

@@ -186,36 +186,3 @@
     state: started
     timeout: 60
   when: inference_gateway_enabled | default(true)
-
-# --- disabled: restore the previous state, service and files included --------
-
-- name: Stop and disable the gateway service
-  ansible.builtin.systemd_service:
-    name: "{{ inference_gateway_service_name }}"
-    state: stopped
-    enabled: false
-  failed_when: false
-  when: not (inference_gateway_enabled | default(true))
-
-- name: Remove the gateway systemd unit
-  ansible.builtin.file:
-    path: "/etc/systemd/system/{{ inference_gateway_service_name }}.service"
-    state: absent
-  when: not (inference_gateway_enabled | default(true))
-
-- name: Remove the gateway configuration directory
-  ansible.builtin.file:
-    path: "{{ inference_gateway_config_dir }}"
-    state: absent
-  when: not (inference_gateway_enabled | default(true))
-
-- name: Remove the gateway virtualenv and its interpreter
-  ansible.builtin.file:
-    path: "{{ inference_gateway_root }}"
-    state: absent
-  when: not (inference_gateway_enabled | default(true))
-
-- name: Reload the systemd manager configuration
-  ansible.builtin.systemd_service:
-    daemon_reload: true
-  when: not (inference_gateway_enabled | default(true))

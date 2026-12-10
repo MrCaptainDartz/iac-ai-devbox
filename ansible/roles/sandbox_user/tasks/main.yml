@@ -27,13 +27,16 @@
     append: true
     state: present
 
-- name: Restrict the sandbox account's home (traverse-only for shared group)
+- name: Restrict sandbox and Paseo homes (traverse-only for shared group)
   ansible.builtin.file:
-    path: "/home/{{ sandbox_user_name }}"
+    path: "/home/{{ item }}"
     state: directory
-    owner: "{{ sandbox_user_name }}"
+    owner: "{{ item }}"
     group: "{{ sandbox_user_shared_group }}"
     mode: '0710'
+  loop:
+    - "{{ sandbox_user_name }}"
+    - "{{ sandbox_user_orchestrator_name }}"
 
 - name: Give the sandbox account the KVM device
   ansible.builtin.user:

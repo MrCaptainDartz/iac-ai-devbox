@@ -61,24 +61,38 @@
       export PATH="{{ paseo_server_node_root }}/bin:$PATH"
   when: paseo_server_enabled | default(false)
 
+- name: Create Paseo user-owned npm prefix for in-app self-updates
+  ansible.builtin.file:
+    path: "{{ paseo_server_npm_prefix }}"
+    state: directory
+    owner: "{{ paseo_server_user }}"
+    group: "{{ paseo_server_user }}"
+    mode: '0755'
+  when: paseo_server_enabled | default(false)
+
 - name: Check installed Paseo CLI version
   ansible.builtin.command:
-    cmd: "{{ paseo_server_node_root }}/bin/paseo --version"
+    cmd: "{{ paseo_server_bin }} --version"
   register: paseo_installed_version
   changed_when: false
   failed_when: false
   when: paseo_server_enabled | default(false)
 
-- name: Install pinned @getpaseo/cli
+# Installed once in a user-owned prefix so Paseo Desktop can self-update without re-running Ansible.
+- name: Install @getpaseo/cli into user-owned npm prefix
   ansible.builtin.command:
     cmd: >-
-      {{ paseo_server_node_root }}/bin/npm install --global --no-audit --no-fund
-      @getpaseo/cli@{{ paseo_server_version }}
+      {{ paseo_server_node_root }}/bin/npm install --global --prefix {{ paseo_server_npm_prefix }}
+      --no-audit --no-fund @getpaseo/cli@{{ paseo_server_version }}
+  become: true
+  become_user: "{{ paseo_server_user }}"
   environment:
-    PATH: "{{ paseo_server_node_root }}/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+    HOME: "{{ paseo_server_user_home }}"
+    NPM_CONFIG_PREFIX: "{{ paseo_server_npm_prefix }}"
+    PATH: "{{ paseo_server_npm_prefix }}/bin:{{ paseo_server_node_root }}/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
   when:
     - paseo_server_enabled | default(false)
-    - paseo_server_version not in (paseo_installed_version.stdout | default(''))
+    - paseo_installed_version.rc | default(1) != 0
   notify: Restart Paseo server
 
 - name: Check installed Pi CLI version
@@ -107,17 +121,22 @@
   changed_when: false
   when: paseo_server_enabled | default(false)
 
-- name: Symlink paseo and pi into /usr/local/bin
+- name: Symlink node, npm, and pi into /usr/local/bin (paseo stays user-local to prevent paseo -> root privilege escalation)
   ansible.builtin.file:
-    src: "{{ paseo_server_node_root }}/bin/{{ item }}"
-    dest: "/usr/local/bin/{{ item }}"
+    src: "{{ item.src }}"
+    dest: "/usr/local/bin/{{ item.name }}"
     state: link
     force: true
   loop:
-    - node
-    - npm
-    - paseo
-    - pi
+    - { name: node, src: "{{ paseo_server_node_root }}/bin/node" }
+    - { name: npm, src: "{{ paseo_server_node_root }}/bin/npm" }
+    - { name: pi, src: "{{ paseo_server_node_root }}/bin/pi" }
+  when: paseo_server_enabled | default(false)
+
+- name: Ensure /usr/local/bin/paseo symlink does not exist globally
+  ansible.builtin.file:
+    path: /usr/local/bin/paseo
+    state: absent
   when: paseo_server_enabled | default(false)
 
 - name: Ensure local output directory exists
@@ -194,22 +213,22 @@
     mode: '0644'
   when: paseo_server_enabled | default(false)
 
-- name: Create Paseo home, projects, PM, and Pi config directories
+- name: Create Paseo home, projects, bot, and Pi config directories
   ansible.builtin.file:
     path: "{{ item.path }}"
     state: directory
     owner: "{{ paseo_server_user }}"
-    group: "{{ paseo_server_user }}"
+    group: "{{ item.group | default(paseo_server_user) }}"
     mode: "{{ item.mode }}"
   loop:
     - { path: "{{ paseo_server_user_home }}/.paseo", mode: '0700' }
-    - { path: "{{ paseo_server_repos_root }}", mode: '0750' }
-    - { path: "{{ paseo_server_pm_root }}", mode: '0750' }
+    - { path: "{{ paseo_server_repos_root }}", group: "{{ sandbox_user_shared_group | default(paseo_server_user) }}", mode: '2750' }
+    - { path: "{{ paseo_server_bot_root }}", mode: '0750' }
     - { path: "{{ paseo_server_user_home }}/.pi", mode: '0700' }
     - { path: "{{ paseo_server_user_home }}/.pi/agent", mode: '0700' }
   when: paseo_server_enabled | default(false)
 
-- name: Deploy host-side Pi gateway configuration for catalog discovery and PM agents
+- name: Deploy host-side Pi gateway configuration for catalog discovery
   ansible.builtin.template:
     src: "{{ item.src }}"
     dest: "{{ paseo_server_user_home }}/.pi/agent/{{ item.dest }}"
@@ -221,15 +240,33 @@
     - { src: host-pi-settings.json.j2, dest: settings.json }
   when: paseo_server_enabled | default(false)
 
-- name: Deploy Paseo daemon configuration
-  ansible.builtin.template:
-    src: paseo-config.json.j2
-    dest: "{{ paseo_server_user_home }}/.paseo/config.json"
-    owner: "{{ paseo_server_user }}"
-    group: "{{ paseo_server_user }}"
-    mode: '0600'
+# Deep-merge Ansible-managed keys over existing config.json (Ansible wins on conflict; UI profiles/settings are preserved).
+- name: Merge managed Paseo daemon configuration without clobbering UI settings
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: |
+      set -euo pipefail
+      cfg={{ (paseo_server_user_home ~ '/.paseo/config.json') | quote }}
+      managed="$(mktemp)"
+      merged="$(mktemp)"
+      trap 'rm -f "$managed" "$merged"' EXIT
+      cat > "$managed" <<'JSON'
+      {{ lookup('ansible.builtin.template', 'paseo-config.json.j2') }}
+      JSON
+      if [ -s "$cfg" ] && jq -e 'type == "object"' "$cfg" >/dev/null 2>&1; then
+        jq -s '.[0] * .[1]' "$cfg" "$managed" > "$merged"
+      else
+        jq '.' "$managed" > "$merged"
+      fi
+      if [ -f "$cfg" ] && cmp -s "$cfg" "$merged"; then
+        exit 0
+      fi
+      install -o {{ paseo_server_user | quote }} -g {{ paseo_server_user | quote }} -m 0600 "$merged" "$cfg"
+      echo CHANGED
+  register: paseo_config_merge
+  changed_when: "'CHANGED' in paseo_config_merge.stdout"
   when: paseo_server_enabled | default(false)
-  notify: Restart Paseo server
+  notify: Reload Paseo config
 
 - name: Deploy the devbox-wrap Launch-wrap executable
   ansible.builtin.template:
@@ -267,16 +304,19 @@
     mode: '0755'
   when: paseo_server_enabled | default(false)
 
-- name: Create the paseo-msb plugin directory
+- name: Create the paseo-msb plugin directories
   ansible.builtin.file:
-    path: "{{ paseo_server_plugin_dir }}"
+    path: "{{ item }}"
     state: directory
     owner: root
     group: root
     mode: '0755'
+  loop:
+    - "{{ paseo_server_plugin_dir }}"
+    - "{{ paseo_server_plugin_dir }}/shared"
   when: paseo_server_enabled | default(false)
 
-- name: Deploy the paseo-msb plugin manifest, client UI, and server hooks
+- name: Deploy the paseo-msb plugin manifest, shared contracts, client UI, and server hooks
   ansible.builtin.template:
     src: "paseo-msb/{{ item }}.j2"
     dest: "{{ paseo_server_plugin_dir }}/{{ item }}"
@@ -285,10 +325,11 @@
     mode: '0644'
   loop:
     - paseo-plugin.json
+    - shared/projects.ts
     - index.client.tsx
     - index.server.ts
   when: paseo_server_enabled | default(false)
-  notify: Restart Paseo server
+  notify: Reload paseo-msb plugin
 
 - name: Deploy the Paseo daemon systemd unit
   ansible.builtin.template:
@@ -314,17 +355,14 @@
   ansible.builtin.meta: flush_handlers
   when: paseo_server_enabled | default(false)
 
-- name: Wait for Paseo daemon to listen on loopback and LAN
+- name: Wait for Paseo daemon to listen on loopback
   ansible.builtin.wait_for:
-    host: "{{ item }}"
+    host: "127.0.0.1"
     port: "{{ paseo_server_port }}"
     timeout: 60
-  loop:
-    - "127.0.0.1"
-    - "{{ paseo_server_bind }}"
   when: paseo_server_enabled | default(false)
 
-- name: Verify Paseo web UI answers on its HTTP port
+- name: Verify Paseo web UI answers on loopback
   ansible.builtin.command:
     cmd: "curl -sS -o /dev/null -w '%{http_code}' -m 5 http://127.0.0.1:{{ paseo_server_port }}/"
   register: paseo_web_probe
@@ -334,34 +372,36 @@
   until: paseo_web_probe.stdout in ['200', '302', '401']
   when: paseo_server_enabled | default(false)
 
-- name: Assert Paseo UFW source CIDR is restricted (never 0.0.0.0/0 or any)
-  ansible.builtin.assert:
-    that:
-      - paseo_server_ufw_allow_from is defined
-      - paseo_server_ufw_allow_from | trim | length > 0
-      - paseo_server_ufw_allow_from | trim not in ['0.0.0.0/0', '::/0', 'any', 'Anywhere']
-    fail_msg: "paseo_server_ufw_allow_from must be a restricted private/VPN CIDR (e.g. 10.0.0.0/8), not '{{ paseo_server_ufw_allow_from }}'."
+- name: Register the bot project in Paseo when absent
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: |
+      set -euo pipefail
+      if [ -r {{ (paseo_server_config_dir ~ '/daemon.env') | quote }} ]; then
+        set -a
+        source {{ (paseo_server_config_dir ~ '/daemon.env') | quote }}
+        set +a
+      fi
+      bot_root={{ paseo_server_bot_root | quote }}
+      if {{ paseo_server_bin | quote }} project ls --json | jq -e --arg p "$bot_root" '(if type == "array" then . else (.projects // .entries // []) end) | any(.[]; (.path // .rootPath // .cwd) == $p)' >/dev/null 2>&1; then
+        exit 0
+      fi
+      {{ paseo_server_bin | quote }} project create "$bot_root" --json >/dev/null
+      echo CHANGED
+  become: true
+  become_user: "{{ paseo_server_user }}"
+  environment:
+    HOME: "{{ paseo_server_user_home }}"
+    PASEO_HOME: "{{ paseo_server_user_home }}/.paseo"
+  register: paseo_bot_project_register
+  changed_when: "'CHANGED' in paseo_bot_project_register.stdout"
   when: paseo_server_enabled | default(false)
 
-- name: Remove any unrestricted Paseo UFW rule before adding the scoped rule
-  ansible.builtin.command: "ufw delete allow {{ paseo_server_port }}/tcp"
-  register: paseo_ufw_del
-  changed_when: "'Rule deleted' in paseo_ufw_del.stdout"
-  failed_when: false
-  when: paseo_server_enabled | default(false)
-
-- name: Open the Paseo port in UFW for the allowed private/WireGuard CIDR only
-  ansible.builtin.command: >-
-    ufw allow from {{ paseo_server_ufw_allow_from }} to any port {{ paseo_server_port }} proto tcp
-  register: paseo_ufw
-  changed_when: "'Rule added' in paseo_ufw.stdout"
-  when: paseo_server_enabled | default(false)
-
-- name: Report the Paseo Web UI URL and password path
+- name: Report the Paseo SSH endpoint and password path
   ansible.builtin.debug:
     msg:
-      - "Paseo Web UI: http://{{ paseo_server_bind }}:{{ paseo_server_port }}/ (UFW allowed from {{ paseo_server_ufw_allow_from }})"
+      - "Paseo Remote SSH endpoint: ssh://{{ paseo_server_user }}@<vm-ip> (daemon bound to 127.0.0.1:{{ paseo_server_port }} only)"
       - "Paseo password file (control node): {{ paseo_server_password_file }}"
-      - "PM orchestrator project (auto-sandboxed in pm microVMs with /pm-memory): {{ paseo_server_pm_root }}"
-      - "Projects directory (auto-sandboxed in code microVMs): {{ paseo_server_repos_root }}"
+      - "Bot project (auto-sandboxed in bot microVMs with /projects:ro): {{ paseo_server_bot_root }}"
+      - "Projects directory (auto-sandboxed in worker microVMs): {{ paseo_server_repos_root }}"
   when: paseo_server_enabled | default(false)

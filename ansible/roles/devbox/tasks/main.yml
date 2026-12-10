@@ -179,7 +179,7 @@
     mode: '0755'
   when: devbox_msb_enabled | default(false)
 
-- name: Create workspace root, PM memory, and restricted msb state directories
+- name: Create workspace root and restricted msb state directories
   ansible.builtin.file:
     path: "{{ item.path }}"
     state: directory
@@ -188,33 +188,8 @@
     mode: "{{ item.mode }}"
   loop:
     - { path: "{{ devbox_workspace_root }}", group: "{{ devbox_shared_group }}", mode: '0750' }
-    - { path: "{{ devbox_workspace_pm_memory_dir }}", group: "{{ devbox_shared_group }}", mode: '0750' }
     - { path: "/home/{{ devbox_msb_dev_name }}/.microsandbox", group: "{{ devbox_msb_dev_name }}", mode: '0700' }
   when: devbox_msb_enabled | default(false)
-
-- name: Create the harness settings directory
-  ansible.builtin.file:
-    path: /etc/devbox/pi/profiles
-    state: directory
-    owner: root
-    group: "{{ devbox_msb_dev_name }}"
-    mode: '0755'
-
-- name: Deploy the harness settings
-  ansible.builtin.copy:
-    src: "{{ playbook_dir }}/../image/workspace/settings.json"
-    dest: /etc/devbox/pi/settings.json
-    owner: root
-    group: "{{ devbox_msb_dev_name }}"
-    mode: '0644'
-
-- name: Deploy the harness profiles
-  ansible.builtin.copy:
-    src: "{{ playbook_dir }}/../image/workspace/profiles/"
-    dest: /etc/devbox/pi/profiles/
-    owner: root
-    group: "{{ devbox_msb_dev_name }}"
-    mode: '0644'
 
 - name: Create the user unit directory
   ansible.builtin.file:

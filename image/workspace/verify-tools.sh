@@ -1,15 +1,5 @@
 #!/bin/bash
-# The effect, checked at build time and again inside every live workspace: a binary that answers
-# here is a binary an agent can run.
-#
-# Each check carries its own name, because the command and the name are not the same thing: the
-# `git lfs` check is about `git-lfs`, and deriving the name from argv called it `git` (measured).
-#
-#   verify-tools           human output
-#   verify-tools --json    {"git": "...", "git-lfs": "...", ...}
-#
-# No pipes into `head`: under `pipefail`, the reader closing first turns a working command into a
-# 141 and the check lies (measured).
+# Verifies all workspace toolchain binaries at build time and inside live sandboxes (--json supported).
 set -uo pipefail
 
 declare -A results=()
@@ -41,6 +31,7 @@ check sops       sops --version
 check gitleaks   gitleaks version
 check ast-grep   sg --version
 check docker     docker --version
+check fd         fd --version
 check jq         jq --version
 
 if [ "${1:-}" = "--json" ]; then

@@ -2,4 +2,5 @@
 # defaults file for ollama
 ollama_enabled: true
 ollama_signin_required: false
+ollama_signin_url_file: "{{ playbook_dir }}/output/ollama-signin-url.txt"
 ollama_models: []

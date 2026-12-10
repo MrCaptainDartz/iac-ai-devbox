@@ -11,24 +11,22 @@ paseo_server_node_version: "22.23.5"
 paseo_server_node_sha256: "cdeb8670a0c81f51b4dc4ac61919f9b1ad917b304bf8221eb939570663d240f8"
 paseo_server_node_url: "https://nodejs.org/dist/v{{ paseo_server_node_version }}/node-v{{ paseo_server_node_version }}-linux-x64.tar.xz"
 paseo_server_node_root: /opt/node
+paseo_server_npm_prefix: "{{ paseo_server_user_home }}/.npm-global"
+paseo_server_bin: "{{ paseo_server_npm_prefix }}/bin/paseo"
 paseo_server_download_dir: /var/cache/paseo-server
 paseo_server_version: "0.19.2"
 paseo_server_pi_version: "1.8.0"
 
-paseo_server_bind: "{{ ansible_facts['default_ipv4']['address'] | default('127.0.0.1') }}"
-paseo_server_listen_list: >-
-  {{ (['127.0.0.1:' ~ paseo_server_port, paseo_server_bind ~ ':' ~ paseo_server_port]) | unique | join(',') }}
-paseo_server_ufw_allow_from: "10.0.0.0/8"
+paseo_server_listen_list: "127.0.0.1:{{ paseo_server_port }}"
 paseo_server_hostnames:
   - "devbox.local"
-  - "devbox.infra-dev.local"
 
 # Leave empty to generate once on the control node into paseo_server_password_file (0600).
 paseo_server_password: ""
-paseo_server_password_file: "{{ playbook_dir }}/../output/paseo-password.txt"
+paseo_server_password_file: "{{ playbook_dir }}/output/paseo-password.txt"
 
 paseo_server_repos_root: "{{ paseo_server_user_home }}/projects"
-paseo_server_pm_root: "{{ paseo_server_user_home }}/pm"
+paseo_server_bot_root: "{{ paseo_server_user_home }}/bot"
 paseo_server_plugin_dir: /opt/paseo-plugins/paseo-msb
 paseo_server_wrap_binary: /usr/local/bin/devbox-wrap
 paseo_server_endpoint_key: "{{ dev_user_endpoint_key | default('/home/' ~ dev_name ~ '/.ssh/endpoint_ed25519') }}"

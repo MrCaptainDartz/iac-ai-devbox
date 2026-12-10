@@ -5,14 +5,17 @@ set -euo pipefail
 MSB={{ devbox_msb_binary | quote }}
 IMAGE={{ devbox_workspace_image | quote }}
 ROOT={{ devbox_workspace_root | quote }}
-PM_MEMORY_DIR={{ devbox_workspace_pm_memory_dir | quote }}
+PROJECTS_ROOT={{ paseo_server_repos_root | default('/home/' ~ dev_name ~ '/projects') | quote }}
 IMPORTS_DIR="$ROOT/_imports"
 LOCK_FILE="$ROOT/.lock"
 BASE={{ devbox_workspace_ssh_port_base }}
 SPAN={{ devbox_workspace_ssh_port_span }}
 DOCKER_GB={{ devbox_workspace_docker_disk_gb }}
+CPUS={{ devbox_workspace_cpus | default(4) }}
+BOT_CPUS={{ devbox_workspace_bot_cpus | default(2) }}
 MEMORY_MB={{ devbox_workspace_memory_mb }}
-PM_MEMORY_MB={{ devbox_workspace_pm_memory_mb | default(2048) }}
+BOT_MEMORY_MB={{ devbox_workspace_bot_memory_mb | default(2048) }}
+MAX_SANDBOXES={{ devbox_workspace_max_sandboxes | default(8) }}
 PASEO_PORT={{ paseo_server_port | default(6767) }}
 RELAY_HOST=127.0.0.1
 RELAY_PORT={{ git_broker_ssh_port | default(2222) }}
@@ -20,7 +23,6 @@ RELAY_KNOWN_HOSTS=/etc/devbox/relay_known_hosts
 RELAY_KEY_HELPER={{ devbox_relay_key_helper | quote }}
 HOST_ALIAS=host.microsandbox.internal
 TOKEN_DIR=/etc/devbox
-PI_DIR=/etc/devbox/pi
 SHARED_GROUP={{ devbox_shared_group | quote }}
 ENDPOINT_KEY={{ devbox_orchestrator_endpoint_key | quote }}
 export MSB_LIBKRUNFW_PATH={{ devbox_msb_libkrunfw | quote }}
@@ -45,6 +47,7 @@ rollback() {
   [ "$ROLLBACK" = 1 ] || return 0
   say "rolling back (exit $rc)"
   if [ -n "$MADE_SANDBOX" ]; then
+    systemctl --user stop "devbox-workspace@$MADE_SANDBOX" >/dev/null 2>&1 || true
     "$MSB" stop "$MADE_SANDBOX" >/dev/null 2>&1 || true
     "$MSB" rm -f "$MADE_SANDBOX" >/dev/null 2>&1 || say "warning: sandbox $MADE_SANDBOX may remain"
   fi
@@ -59,7 +62,7 @@ trap rollback EXIT
 
 usage() {
   cat >&2 <<'USAGE'
-usage: devbox-workspace create [--mode <code|pm>] --forge <name|public|none> (--repo <owner/name> | --url <https-url>) [--branch <name>] [--sha <commit>] --instance <slug> [--profile <name>]
+usage: devbox-workspace create [--mode <worker|bot>] --forge <name|public|none> (--repo <owner/name> | --url <https-url>) [--branch <name>] [--sha <commit>] --instance <slug>
        devbox-workspace destroy|suspend|resume <instance>
        devbox-workspace import --forge <name> --repo <owner/name> | cleanup-import <slug>
        devbox-workspace ls [--json] | prune [--apply] | doctor | exec <instance> -- <cmd...>
@@ -73,9 +76,8 @@ repo_ok() {
   local a="${1%%/*}" b="${1#*/}"
   [ "$a" != "." ] && [ "$a" != ".." ] && [ "$b" != "." ] && [ "$b" != ".." ]
 }
-pm_name_ok() { [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] && [ "$1" != "." ] && [ "$1" != ".." ]; }
+bot_name_ok() { [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] && [ "$1" != "." ] && [ "$1" != ".." ]; }
 instance_ok() { [[ "$1" =~ ^[a-z0-9][a-z0-9-]{0,31}$ ]]; }
-profile_ok() { [[ "$1" =~ ^[a-z0-9][a-z0-9-]{0,31}$ ]]; }
 sha_ok() { [[ "$1" =~ ^[0-9a-f]{7,40}$ ]]; }
 url_ok() { [[ "$1" =~ ^https://[A-Za-z0-9._:/-]+$ ]]; }
 
@@ -105,9 +107,18 @@ meta_get() { jq -r "$1" "$2/meta.json"; }
 port_free() { [ -z "$(ss -H -ltn "sport = :$1" 2>/dev/null)" ]; }
 
 pick_port() {
-  local p
+  local p m in_use
   for ((p = BASE; p < BASE + SPAN; p++)); do
-    if port_free "$p" && ! jq -e --argjson p "$p" 'select(.port == $p)' "$ROOT"/*/*/*/meta.json >/dev/null 2>&1; then
+    port_free "$p" || continue
+    in_use=0
+    for m in "$ROOT"/*/*/*/meta.json; do
+      [ -e "$m" ] || continue
+      [[ "$m" == "$IMPORTS_DIR/"* ]] && continue
+      if jq -e --argjson p "$p" 'select(.port == $p)' "$m" >/dev/null 2>&1; then
+        in_use=1; break
+      fi
+    done
+    if [ "$in_use" -eq 0 ]; then
       printf '%s' "$p"; return 0
     fi
   done
@@ -128,7 +139,7 @@ run_msb_with_forge() {
 json_connection() {
   local dir="$1"
   jq -n \
-    --arg instance "$(meta_get .instance "$dir")" --arg mode "$(meta_get '.mode // "code"' "$dir")" \
+    --arg instance "$(meta_get .instance "$dir")" --arg mode "$(meta_get '.mode // "worker"' "$dir")" \
     --arg forge "$(meta_get .forge "$dir")" --arg repo "$(meta_get .repo "$dir")" \
     --arg url "$(meta_get '.url // ""' "$dir")" --arg branch "$(meta_get .branch "$dir")" \
     --arg port "$(meta_get .port "$dir")" --arg root "$(meta_get .projectRoot "$dir")" \
@@ -158,7 +169,7 @@ checkout_branch() {
 }
 
 cmd_create() {
-  local mode="code" forge="" repo="" url="" branch="" sha="" instance="" profile="default"
+  local mode="worker" forge="" repo="" url="" branch="" sha="" instance=""
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --mode) mode="${2:-}"; shift 2 ;;
@@ -168,25 +179,22 @@ cmd_create() {
       --branch) branch="${2:-}"; shift 2 ;;
       --sha) sha="${2:-}"; shift 2 ;;
       --instance) instance="${2:-}"; shift 2 ;;
-      --profile) profile="${2:-}"; shift 2 ;;
       *) die "unknown or disallowed create option: $1" 2 ;;
     esac
   done
-  [[ "$mode" =~ ^(code|pm)$ ]] || die "mode must be 'code' or 'pm' (got '$mode')" 2
+  [[ "$mode" =~ ^(worker|bot)$ ]] || die "mode must be 'worker' or 'bot' (got '$mode')" 2
   [ -n "$instance" ] || usage
   instance_ok "$instance" || die "instance must match [a-z0-9][a-z0-9-]*" 2
   [ -z "$sha" ] || sha_ok "$sha" || die "sha must be 7 to 40 lowercase hex characters" 2
-  profile_ok "$profile" || die "invalid profile name: $profile" 2
-  [ "$profile" = default ] || [ -r "$PI_DIR/profiles/$profile.json" ] || die "unknown profile: $profile" 2
 
   local owner="" name=""
-  if [ "$mode" = "pm" ]; then
+  if [ "$mode" = "bot" ]; then
     forge="none"
-    local pm_name="${repo##*/}"
-    pm_name="$(printf '%s' "${pm_name:-pm}" | tr -c 'A-Za-z0-9._-' '-' | sed 's/^-*//;s/-*$//')"
-    pm_name="${pm_name:-pm}"
-    pm_name_ok "$pm_name" || die "invalid PM workspace name: $pm_name" 2
-    owner="_pm"; name="$pm_name"; repo="_pm/$pm_name"; branch="${branch:-pm}"
+    local bot_name="${repo##*/}"
+    bot_name="$(printf '%s' "${bot_name:-bot}" | tr -c 'A-Za-z0-9._-' '-' | sed 's/^-*//;s/-*$//')"
+    bot_name="${bot_name:-bot}"
+    bot_name_ok "$bot_name" || die "invalid bot workspace name: $bot_name" 2
+    owner="_bot"; name="$bot_name"; repo="_bot/$bot_name"; branch="${branch:-bot}"
   else
     [ -n "$forge" ] || usage
     if [ "$forge" = "public" ]; then
@@ -223,6 +231,17 @@ cmd_create() {
     die "instance '$instance' already exists under another repository or runtime entry" 2
   fi
 
+  local active_count=0 m
+  for m in "$ROOT"/*/*/*/meta.json; do
+    [ -e "$m" ] || continue
+    [[ "$m" == "$IMPORTS_DIR/"* ]] && continue
+    active_count=$((active_count + 1))
+  done
+  if [ "$MAX_SANDBOXES" -gt 0 ] && [ "$active_count" -ge "$MAX_SANDBOXES" ]; then
+    exec 8>&-
+    die "sandbox limit reached ($active_count/$MAX_SANDBOXES) — archive an unused workspace first" 4
+  fi
+
   local port; port="$(pick_port)"
   local sb="$dir/.devbox" sessions="$dir/.devbox/sessions" clone="$dir/repo"
   mkdir -p "$sessions" "$ROOT/$owner/$name"
@@ -232,25 +251,26 @@ cmd_create() {
   jq -n --arg repo "$repo" --arg mode "$mode" --arg forge "$forge" --arg url "$url" \
         --arg branch "$branch" --arg instance "$instance" --arg port "$port" \
         --arg root "$clone" --arg sessions "$sessions" --arg key "$ENDPOINT_KEY" --arg dir "$dir" \
-        --arg image "$IMAGE" --arg profile "$profile" --arg created "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+        --arg image "$IMAGE" --arg created "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
         '{repo: $repo, mode: $mode, forge: $forge, url: $url, branch: $branch, sha: "", instance: $instance,
           port: ($port | tonumber), projectRoot: $root, sessionsDir: $sessions, keyFile: $key, dir: $dir,
-          created: $created, image: $image, imageDigest: "pending", profile: $profile, creating: true}' \
+          created: $created, image: $image, imageDigest: "pending", creating: true}' \
     > "$dir/meta.json"
   ROLLBACK=1; MADE_DIR="$dir"; MADE_PARENTS="$ROOT/$owner/$name $ROOT/$owner"
   exec 8>&-
 
   local -a msb_mounts=() secret_args=() docker_args=() dns_args=(--dns-nameserver 127.0.0.53)
-  local mem_mb="$MEMORY_MB"
+  local cpus="$CPUS" mem_mb="$MEMORY_MB"
   local rules="allow@public:tcp:443,allow@host:tcp:{{ inference_gateway_port | default(4000) }},allow@dns"
 
-  if [ "$mode" = "pm" ]; then
-    mkdir -p "$clone" "$PM_MEMORY_DIR"
+  if [ "$mode" = "bot" ]; then
+    mkdir -p "$clone"
     chgrp "$SHARED_GROUP" "$clone"
     chmod 2750 "$clone"
-    msb_mounts+=(--mount-dir "$PM_MEMORY_DIR:/pm-memory")
+    [ -d "$PROJECTS_ROOT" ] && msb_mounts+=(--mount-dir "$PROJECTS_ROOT:/projects:ro,uid=0,gid=0")
     rules="$rules,allow@host:tcp:$PASEO_PORT"
-    mem_mb="$PM_MEMORY_MB"
+    cpus="$BOT_CPUS"
+    mem_mb="$BOT_MEMORY_MB"
   elif [ "$forge" = "public" ]; then
     GIT_LFS_SKIP_SMUDGE=1 GIT_TERMINAL_PROMPT=0 \
       git -c core.hooksPath=/dev/null -c http.followRedirects=false clone --quiet "$url" "$clone" >&2 \
@@ -296,35 +316,29 @@ CONF
     docker_args=(--mount-owned "/var/lib/docker:kind=disk,size=${DOCKER_GB}G")
   fi
 
-  if [ "$mode" = "code" ]; then
+  if [ "$mode" = "worker" ]; then
     # Write .git/config before chgrp/chmod so git's atomic rewrite keeps group readability.
     safe_git -C "$clone" config core.hooksPath /nonexistent-hooks
+    safe_git -C "$clone" config user.name {{ devbox_git_user_name | quote }}
+    safe_git -C "$clone" config user.email {{ devbox_git_user_email | quote }}
     chgrp -R "$SHARED_GROUP" "$clone"
     chmod -R g+rX "$clone"
     chmod 2750 "$clone"
   fi
 
-  local settings_mount=()
-  if [ "$profile" != default ]; then
-    jq -s '.[0] as $base | .[1] as $over | ($base * $over) | .packages = ((($base.packages // []) + ($over.packages // [])) | unique)' \
-      "$PI_DIR/settings.json" "$PI_DIR/profiles/$profile.json" > "$sb/settings.json" || die "could not merge '$profile' profile" 3
-    chmod 0600 "$sb/settings.json"
-    settings_mount=(--mount-file "$sb/settings.json:/root/.pi/agent/settings.json")
-  fi
-
   local -a msb_cmd=(
     "$MSB" create "$IMAGE" --name "$instance"
     --mount-dir "$clone:$clone" --mount-dir "$sessions:$sessions"
-    "${docker_args[@]}" "${msb_mounts[@]}" "${settings_mount[@]}"
+    "${docker_args[@]}" "${msb_mounts[@]}"
     --net-default-egress deny --net-rule "$rules" "${dns_args[@]}" "${secret_args[@]}"
-    --memory "${mem_mb}M"
+    --cpus "$cpus" --memory "${mem_mb}M"
   )
   run_msb_with_forge "$forge" "${msb_cmd[@]}" >&2 || die "msb create failed" 3
   MADE_SANDBOX="$instance"
 
   # Background dockerd warmup keeps create well under Paseo's 30 s hook timeout.
   local post_cmd='rmdir /workspace 2>/dev/null || true; ln -sfn "$1" /workspace'
-  [ "$mode" = "code" ] && post_cmd="$post_cmd; nohup /usr/local/bin/devbox-warmup >/var/log/devbox-warmup.log 2>&1 </dev/null &"
+  [ "$mode" = "worker" ] && post_cmd="$post_cmd; nohup /usr/local/bin/devbox-warmup >/var/log/devbox-warmup.log 2>&1 </dev/null &"
   "$MSB" exec "$instance" -- sh -c "$post_cmd" _ "$clone" </dev/null >&2 || say "warning: post-boot setup failed in $instance"
 
   local image_digest
@@ -332,11 +346,11 @@ CONF
   jq -n --arg repo "$repo" --arg mode "$mode" --arg forge "$forge" --arg url "$url" --arg branch "$branch" \
         --arg sha "$sha" --arg instance "$instance" --arg port "$port" \
         --arg root "$clone" --arg sessions "$sessions" --arg key "$ENDPOINT_KEY" --arg dir "$dir" \
-        --arg image "$IMAGE" --arg image_digest "${image_digest:-unknown}" --arg profile "$profile" \
+        --arg image "$IMAGE" --arg image_digest "${image_digest:-unknown}" \
         --arg created "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
         '{repo: $repo, mode: $mode, forge: $forge, url: $url, branch: $branch, sha: $sha, instance: $instance,
           port: ($port | tonumber), projectRoot: $root, sessionsDir: $sessions, keyFile: $key, dir: $dir,
-          created: $created, image: $image, imageDigest: $image_digest, profile: $profile}' \
+          created: $created, image: $image, imageDigest: $image_digest}' \
     > "$dir/meta.json"
 
   systemctl --user start "devbox-workspace@$instance" >&2 || { journalctl --user -u "devbox-workspace@$instance" -n 20 >&2 || true; die "SSH endpoint failed to start" 3; }
@@ -429,6 +443,9 @@ cmd_resume() {
   [ -n "$dir" ] || die "unknown instance: $instance"
   local forge; forge="$(meta_get .forge "$dir")"
   run_msb_with_forge "$forge" "$MSB" resume "$instance" >/dev/null 2>&1 || run_msb_with_forge "$forge" "$MSB" start "$instance" >&2
+  if [ "$(meta_get '.mode // "worker"' "$dir")" = "worker" ]; then
+    run_msb_with_forge "$forge" "$MSB" exec "$instance" -- sh -c 'nohup /usr/local/bin/devbox-warmup >/var/log/devbox-warmup.log 2>&1 </dev/null &' </dev/null >&2 || true
+  fi
   systemctl --user start "devbox-workspace@$instance" >&2
   sleep 1
   json_connection "$dir"
@@ -440,6 +457,7 @@ cmd_ls() {
   msb_table="$("$MSB" list 2>/dev/null || true)"
   for meta in "$ROOT"/*/*/*/meta.json; do
     [ -e "$meta" ] || continue
+    [[ "$meta" == "$IMPORTS_DIR/"* ]] && continue
     dir="$(dirname "$meta")"
     [ "$(meta_get '.creating // false' "$dir" 2>/dev/null || echo false)" = "true" ] && continue
     inst="$(meta_get .instance "$dir")"
@@ -449,10 +467,10 @@ cmd_ls() {
       [ "$first" = 1 ] || printf ','; first=0
       jq -c --arg state "$state" '. + {state: $state}' "$meta"
     else
-      printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
-        "$inst" "$(meta_get '.mode // "code"' "$dir")" "$(meta_get .forge "$dir")" \
+      printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+        "$inst" "$(meta_get '.mode // "worker"' "$dir")" "$(meta_get .forge "$dir")" \
         "$(meta_get .repo "$dir")" "$(meta_get .branch "$dir")" "$(meta_get .port "$dir")" \
-        "$(meta_get .profile "$dir")" "$state"
+        "$state"
     fi
   done
   [ "$json" = "--json" ] && printf ']\n'
@@ -492,7 +510,10 @@ cmd_exec() {
   instance_ok "$instance" || die "instance must match [a-z0-9][a-z0-9-]*" 2
   [ "${1:-}" = "--" ] && shift
   [ -n "$instance" ] && [ "$#" -gt 0 ] || usage
-  exec "$MSB" exec "$instance" -- "$@"
+  local dir forge="none"
+  dir="$(find_instance "$instance")"
+  [ -n "$dir" ] && forge="$(meta_get .forge "$dir" 2>/dev/null || echo none)"
+  run_msb_with_forge "$forge" "$MSB" exec "$instance" -- "$@"
 }
 
 case "${1:-}" in

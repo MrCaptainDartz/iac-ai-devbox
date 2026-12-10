@@ -44,30 +44,65 @@
 - name: Flush handlers to ensure Ollama runs with localhost binding before model pull
   ansible.builtin.meta: flush_handlers
 
-- name: Run Ollama signin to generate OAuth link
+- name: Check Ollama sign-in status and fetch OAuth link when cloud models are configured
   ansible.builtin.command: ollama signin
   register: ollama_signin_result
   changed_when: false
-  when: ollama_signin_required | default(false)
+  failed_when: false
+  when: >-
+    (ollama_signin_required | default(false))
+    or ((ollama_models | default([]) | select('search', ':cloud$') | list | length) > 0)
+
+- name: Extract Ollama sign-in URL
+  ansible.builtin.set_fact:
+    ollama_signin_url: >-
+      {{ ((ollama_signin_result.stdout | default('')) ~ ' ' ~ (ollama_signin_result.stderr | default('')))
+         | regex_search('https://\S+') | default('', true) }}
+  when: ollama_signin_result is not skipped
+
+- name: Ensure local output directory exists for Ollama sign-in URL
+  ansible.builtin.file:
+    path: "{{ ollama_signin_url_file | dirname }}"
+    state: directory
+    mode: '0700'
+  delegate_to: localhost
+  become: false
+  when:
+    - ollama_signin_url | default('') | length > 0
+
+- name: Write Ollama sign-in URL to control node output file
+  ansible.builtin.copy:
+    content: "{{ ollama_signin_url }}\n"
+    dest: "{{ ollama_signin_url_file }}"
+    mode: '0600'
+  delegate_to: localhost
+  become: false
+  when:
+    - ollama_signin_url | default('') | length > 0
+
+- name: Remove Ollama sign-in URL file once signed in
+  ansible.builtin.file:
+    path: "{{ ollama_signin_url_file }}"
+    state: absent
+  delegate_to: localhost
+  become: false
+  when:
+    - ollama_signin_result is not skipped
+    - (ollama_signin_url | default('') | length) == 0
+
+- name: Report Ollama sign-in URL file when authentication is pending
+  ansible.builtin.debug:
+    msg: "Ollama cloud sign-in pending — open the URL saved in {{ ollama_signin_url_file }}"
+  when:
+    - ollama_signin_url | default('') | length > 0
 
 - name: Pause to allow user to complete Ollama OAuth sign-in
   ansible.builtin.pause:
     prompt: |
-
-      ===============================================================
-      Action Required: Ollama Authentication
-      ===============================================================
-      Ollama needs you to authenticate to use Cloud models.
-      Please open the following link in your browser to sign in:
-
-      {{ ollama_signin_result.stdout }}
-
-      Once you have successfully signed in on the web, come back here.
-      ===============================================================
-      Press ENTER to continue...
+      Open {{ ollama_signin_url }} in your browser to sign in to Ollama, then press ENTER...
   when:
     - ollama_signin_required | default(false)
-    - "'already signed in' not in ollama_signin_result.stdout and 'already signed in' not in ollama_signin_result.stderr"
+    - ollama_signin_url | default('') | length > 0
 
 - name: Verify Ollama sign-in status
   ansible.builtin.command: ollama signin
@@ -75,17 +110,14 @@
   changed_when: false
   when:
     - ollama_signin_required | default(false)
-    - "'already signed in' not in ollama_signin_result.stdout and 'already signed in' not in ollama_signin_result.stderr"
+    - ollama_signin_url | default('') | length > 0
 
 - name: Fail if Ollama authentication was not completed
   ansible.builtin.fail:
-    msg: >
-      Ollama authentication failed!
-      You probably didn't complete the sign-in process via the OAuth link.
-      Please rerun the Playbook and complete the connection step in your web browser.
+    msg: "Ollama authentication failed; complete sign-in via {{ ollama_signin_url_file }} and re-run."
   when:
     - ollama_signin_required | default(false)
-    - "'already signed in' not in ollama_signin_result.stdout and 'already signed in' not in ollama_signin_result.stderr"
+    - ollama_signin_url | default('') | length > 0
     - "'already signed in' not in ollama_verify_signin.stdout and 'already signed in' not in ollama_verify_signin.stderr"
 
 - name: Pull requested Ollama models

@@ -1,5 +1,0 @@
----
-developer_config_vim_enabled: true
-developer_config_git_enabled: true
-# Global empty hooks dir prevents accidental host git hook execution.
-developer_config_git_hooks_path: /usr/share/dev-no-git-hooks

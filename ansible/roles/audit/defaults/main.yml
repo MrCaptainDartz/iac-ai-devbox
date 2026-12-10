@@ -1,20 +1,16 @@
 ---
 audit_dev_name: "{{ dev_name | default('paseo') }}"
-audit_dev_audit_enabled: "{{ dev_audit_enabled | default(security_hardening_auditd_enabled | default(true)) }}"
 audit_upstream_host: "{{ inference_gateway_upstream_url | default('http://127.0.0.1:11434') | urlsplit('hostname') }}"
 audit_upstream_port: "{{ inference_gateway_upstream_url | default('http://127.0.0.1:11434') | urlsplit('port') | default(11434, true) }}"
 audit_sandbox_user: "{{ sandbox_user_name | default('devbox') }}"
-audit_sandbox_uid: "{{ sandbox_user_uid | default(omit) }}"
 audit_msb_path: "{{ devbox_msb_binary | default('/opt/microsandbox/bin/msb') }}"
 audit_msb_libkrunfw: "{{ devbox_msb_libkrunfw | default('/opt/microsandbox/lib/libkrunfw-linux-x86_64.so') }}"
 audit_workspace_helper: "{{ devbox_workspace_helper | default('/usr/local/bin/devbox-workspace') }}"
 audit_relay_path: "{{ git_broker_relay | default('/opt/git-broker/bin/relay') }}"
 audit_inference_alias: "{{ (inference_gateway_models | default(['author'], true) | first).alias | default('author') }}"
 
-audit_public_expected_ports: >-
-  {{ (['22']
-      + ([paseo_server_port | default(6767) | string] if paseo_server_enabled | default(false) else [])
-     ) | map('string') | unique | list }}
+audit_public_expected_ports:
+  - "22"
 
 audit_expected_ports: >-
   {{ (['53']

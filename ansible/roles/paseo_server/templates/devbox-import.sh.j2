@@ -1,17 +1,41 @@
 #!/bin/bash
-# Import a forge or public HTTPS repo into Paseo's projects folder without holding keys.
+# Import or sync forge/public HTTPS repos under PROJECTS_ROOT/<forge>/<owner>/<name> without holding keys.
 set -euo pipefail
 
 PROJECTS_ROOT={{ paseo_server_repos_root | quote }}
 SANDBOX_USER={{ sandbox_user_name | quote }}
+SHARED_GROUP={{ sandbox_user_shared_group | default('devbox-paseo') | quote }}
 HELPER={{ devbox_workspace_helper | default('/usr/local/bin/devbox-workspace') | quote }}
-PASEO_BIN={{ (paseo_server_node_root ~ '/bin/paseo') | quote }}
+PASEO_BIN={{ paseo_server_bin | quote }}
 DAEMON_ENV={{ (paseo_server_config_dir ~ '/daemon.env') | quote }}
+LOCK_FILE="$PROJECTS_ROOT/.import.lock"
+{% raw %}
 
+forge_ok() { [[ "$1" =~ ^[a-z0-9][a-z0-9-]{0,31}$ ]]; }
 repo_ok() {
   [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || return 1
   local a="${1%%/*}" b="${1#*/}"
   [ "$a" != "." ] && [ "$a" != ".." ] && [ "$b" != "." ] && [ "$b" != ".." ]
+}
+
+safe_git() {
+  /usr/bin/git -c core.fsmonitor=false -c core.hooksPath=/dev/null -c core.sshCommand=/bin/false \
+    -c credential.helper= -c gpg.program=/dev/null -c gpg.ssh.program=/dev/null \
+    -c log.showSignature=false "$@"
+}
+
+fix_perms() {
+  local target="$1"
+  chgrp -R "$SHARED_GROUP" "$target" 2>/dev/null || true
+  chmod -R u+rwX,g+rX,go-w "$target"
+}
+
+fix_parent_perms() {
+  local d
+  for d in "$@"; do
+    chgrp "$SHARED_GROUP" "$d" 2>/dev/null || true
+    chmod 2750 "$d"
+  done
 }
 
 register_paseo_project() {
@@ -24,33 +48,158 @@ register_paseo_project() {
   "$PASEO_BIN" project create "$1" --json >/dev/null 2>&1 || true
 }
 
-forge="" repo="" url=""
+sync_one() {
+  local forge="$1" repo="$2" dest="$PROJECTS_ROOT/$1/$2"
+  local sha="" err=""
+  if [ ! -d "$dest/.git" ]; then
+    printf '%s\n' "$(jq -nc --arg project "$forge/$repo" --arg error "not a git repo" '{project:$project,ok:false,error:$error}')"
+    return 1
+  fi
+  if [ "$forge" = "public" ]; then
+    if ! err="$(GIT_LFS_SKIP_SMUDGE=1 GIT_TERMINAL_PROMPT=0 /usr/bin/git -C "$dest" \
+        -c core.hooksPath=/dev/null -c http.followRedirects=false \
+        fetch --prune --quiet origin 2>&1)"; then
+      printf '%s\n' "$(jq -nc --arg project "$forge/$repo" --arg error "${err:-fetch failed}" '{project:$project,ok:false,error:$error}')"
+      return 1
+    fi
+    local branch="" ref=""
+    branch="$(safe_git -C "$dest" rev-parse --abbrev-ref HEAD 2>/dev/null || true)"
+    ref="$(safe_git -C "$dest" symbolic-ref -q refs/remotes/origin/HEAD 2>/dev/null || true)"
+    if [ -z "$ref" ] && [ -n "$branch" ] && [ "$branch" != "HEAD" ]; then
+      safe_git -C "$dest" rev-parse --verify -q "refs/remotes/origin/$branch" >/dev/null 2>&1 && ref="refs/remotes/origin/$branch"
+    fi
+    [ -n "$ref" ] || ref="FETCH_HEAD"
+    safe_git -C "$dest" reset --hard --quiet "$ref" >/dev/null 2>&1 || {
+      printf '%s\n' "$(jq -nc --arg project "$forge/$repo" --arg error "reset failed" '{project:$project,ok:false,error:$error}')"
+      return 1
+    }
+    safe_git -C "$dest" clean -fdq >/dev/null 2>&1 || true
+  else
+    local out="" slug="" src="" errf=""
+    errf="$(mktemp)"
+    if ! out="$(sudo -n -u "$SANDBOX_USER" "$HELPER" import --forge "$forge" --repo "$repo" 2>"$errf")"; then
+      err="$(cat "$errf" 2>/dev/null || true)"; rm -f "$errf"
+      printf '%s\n' "$(jq -nc --arg project "$forge/$repo" --arg error "${err:-import failed}" '{project:$project,ok:false,error:$error}')"
+      return 1
+    fi
+    rm -f "$errf"
+    slug="$(printf '%s' "$out" | jq -r '.slug')"
+    src="$(printf '%s' "$out" | jq -r '.path')"
+    local rc=0
+    err="$(safe_git -C "$dest" -c "safe.directory=$src" fetch --prune --tags --quiet "$src" '+refs/remotes/origin/*:refs/remotes/origin/*' 2>&1)" || rc=$?
+    if [ "$rc" -eq 0 ]; then
+      err="$(safe_git -C "$dest" -c "safe.directory=$src" fetch --quiet "$src" HEAD 2>&1)" || rc=$?
+    fi
+    if [ "$rc" -eq 0 ]; then
+      safe_git -C "$dest" reset --hard --quiet FETCH_HEAD >/dev/null 2>&1 || rc=$?
+      safe_git -C "$dest" clean -fdq >/dev/null 2>&1 || true
+    fi
+    sudo -n -u "$SANDBOX_USER" "$HELPER" cleanup-import "$slug" >/dev/null 2>&1 || true
+    if [ "$rc" -ne 0 ]; then
+      printf '%s\n' "$(jq -nc --arg project "$forge/$repo" --arg error "${err:-sync failed}" '{project:$project,ok:false,error:$error}')"
+      return 1
+    fi
+  fi
+  safe_git -C "$dest" config core.hooksPath /nonexistent-hooks
+  fix_perms "$dest"
+  sha="$(safe_git -C "$dest" rev-parse --short HEAD 2>/dev/null || true)"
+  printf '%s\n' "$(jq -nc --arg project "$forge/$repo" --arg sha "$sha" '{project:$project,ok:true,sha:$sha}')"
+  return 0
+}
+
+mode="import" forge="" repo="" url="" sync_target="" delete_target="" json_out=0
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --forge) forge="${2:-}"; shift 2 ;;
     --repo)  repo="${2:-}"; shift 2 ;;
     --url)   url="${2:-}"; shift 2 ;;
-    *) echo "usage: devbox-import (--forge <name> --repo <owner/name> | --url <https-url>)" >&2; exit 2 ;;
+    --sync)
+      mode="sync"
+      if [ "$#" -gt 1 ] && [[ "${2:-}" != --* ]]; then
+        sync_target="$2"; shift 2
+      else
+        shift
+      fi
+      ;;
+    --delete) mode="delete"; delete_target="${2:-}"; shift 2 ;;
+    --json) json_out=1; shift ;;
+    *) echo "usage: devbox-import (--forge <name> --repo <owner/name> | --url <https-url> | --sync [<forge/owner/name>] | --delete <forge/owner/name> [--json])" >&2; exit 2 ;;
   esac
 done
 
+mkdir -p "$PROJECTS_ROOT"
+exec 9>"$LOCK_FILE"
+flock 9
+
+if [ "$mode" = "delete" ]; then
+  df="${delete_target%%/*}"
+  dr="${delete_target#*/}"
+  forge_ok "$df" && repo_ok "$dr" || { echo "devbox-import: delete target must be <forge>/<owner>/<name>" >&2; exit 2; }
+  dest="$PROJECTS_ROOT/$df/$dr"
+  [ -d "$dest" ] || { echo "devbox-import: $dest does not exist" >&2; exit 1; }
+  rm -rf "$dest"
+  rmdir "$(dirname "$dest")" "$PROJECTS_ROOT/$df" 2>/dev/null || true
+  printf '%s\n' "$dest"
+  exit 0
+fi
+
+if [ "$mode" = "sync" ]; then
+  results=()
+  any_fail=0
+  if [ -n "$sync_target" ]; then
+    sf="${sync_target%%/*}"
+    sr="${sync_target#*/}"
+    forge_ok "$sf" && repo_ok "$sr" || { echo "devbox-import: sync target must be <forge>/<owner>/<name>" >&2; exit 2; }
+    res="$(sync_one "$sf" "$sr")" || any_fail=1
+    results+=("$res")
+  else
+    while IFS= read -r gitdir; do
+      [ -n "$gitdir" ] || continue
+      rel="${gitdir#"$PROJECTS_ROOT/"}"
+      rel="${rel%/.git}"
+      sf="${rel%%/*}"
+      sr="${rel#*/}"
+      forge_ok "$sf" && repo_ok "$sr" || continue
+      res="$(sync_one "$sf" "$sr")" || any_fail=1
+      results+=("$res")
+    done < <(find "$PROJECTS_ROOT" -mindepth 4 -maxdepth 4 -name .git -type d 2>/dev/null | sort)
+  fi
+  if [ "$json_out" -eq 1 ]; then
+    if [ "${#results[@]}" -eq 0 ]; then
+      printf '[]\n'
+    else
+      printf '%s\n' "${results[@]}" | jq -s '.'
+    fi
+  else
+    for r in "${results[@]}"; do
+      printf '%s\n' "$r" | jq -r 'if .ok then "\(.project): ok (\(.sha))" else "\(.project): ERROR \(.error)" end'
+    done
+  fi
+  exit "$any_fail"
+fi
+
 if [ -n "$url" ]; then
+  while [[ "$url" == */ ]]; do url="${url%/}"; done
   [[ "$url" =~ ^https://[A-Za-z0-9._:/-]+$ ]] || { echo "devbox-import: url must be https://" >&2; exit 2; }
   repo="${repo:-$(printf '%s' "${url%.git}" | grep -oE '[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$' || true)}"
   repo_ok "$repo" || { echo "devbox-import: repo must be owner/name (got '$repo')" >&2; exit 2; }
-  dest="$PROJECTS_ROOT/$repo"
+  dest="$PROJECTS_ROOT/public/$repo"
   [ ! -e "$dest" ] || { echo "devbox-import: $dest already exists" >&2; exit 1; }
   mkdir -p "$(dirname "$dest")"
-  GIT_LFS_SKIP_SMUDGE=1 GIT_TERMINAL_PROMPT=0 git -c core.hooksPath=/dev/null clone --quiet "$url" "$dest"
-  git -C "$dest" config core.hooksPath /nonexistent-hooks
+  GIT_LFS_SKIP_SMUDGE=1 GIT_TERMINAL_PROMPT=0 /usr/bin/git -c core.hooksPath=/dev/null -c http.followRedirects=false clone --quiet "$url" "$dest"
+  safe_git -C "$dest" config core.hooksPath /nonexistent-hooks
+  fix_parent_perms "$PROJECTS_ROOT/public" "$(dirname "$dest")"
+  fix_perms "$dest"
+  exec 9>&-
   register_paseo_project "$dest"
   printf '%s\n' "$dest"
   exit 0
 fi
 
-[ -n "$forge" ] && [ -n "$repo" ] || { echo "usage: devbox-import (--forge <name> --repo <owner/name> | --url <https-url>)" >&2; exit 2; }
+[ -n "$forge" ] && [ -n "$repo" ] || { echo "usage: devbox-import (--forge <name> --repo <owner/name> | --url <https-url> | --sync [<forge/owner/name>])" >&2; exit 2; }
+forge_ok "$forge" && [ "$forge" != "public" ] || { echo "devbox-import: invalid forge '$forge'" >&2; exit 2; }
 repo_ok "$repo" || { echo "devbox-import: repo must be owner/name (got '$repo')" >&2; exit 2; }
-dest="$PROJECTS_ROOT/$repo"
+dest="$PROJECTS_ROOT/$forge/$repo"
 [ ! -e "$dest" ] || { echo "devbox-import: $dest already exists" >&2; exit 1; }
 
 out="$(sudo -n -u "$SANDBOX_USER" "$HELPER" import --forge "$forge" --repo "$repo")"
@@ -60,6 +209,9 @@ trap 'sudo -n -u "$SANDBOX_USER" "$HELPER" cleanup-import "$slug" >/dev/null 2>&
 
 mkdir -p "$(dirname "$dest")"
 cp -a "$src" "$dest"
-chmod -R u+rwX,go-w "$dest"
+fix_parent_perms "$PROJECTS_ROOT/$forge" "$(dirname "$dest")"
+fix_perms "$dest"
+exec 9>&-
 register_paseo_project "$dest"
 printf '%s\n' "$dest"
+{% endraw %}

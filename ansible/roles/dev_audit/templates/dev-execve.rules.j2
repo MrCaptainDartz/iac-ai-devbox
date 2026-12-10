@@ -1,8 +1,0 @@
-# Agent execve audit trail (Ansible Managed)
--a always,exit -F arch=b64 -S execve -S execveat -F uid={{ dev_audit_uid_result.stdout }} -k dev-exec
--a always,exit -F arch=b32 -S execve -S execveat -F uid={{ dev_audit_uid_result.stdout }} -k dev-exec
-{% for line in dev_audit_subuid_lines %}
-{% set parts = line.split(':') %}
--a always,exit -F arch=b64 -S execve -S execveat -F uid>={{ parts[1] }} -F uid<={{ (parts[1] | int) + (parts[2] | int) - 1 }} -k dev-exec
--a always,exit -F arch=b32 -S execve -S execveat -F uid>={{ parts[1] }} -F uid<={{ (parts[1] | int) + (parts[2] | int) - 1 }} -k dev-exec
-{% endfor %}

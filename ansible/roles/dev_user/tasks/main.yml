@@ -26,10 +26,19 @@
     group: "{{ dev_user_name }}"
     mode: '0750'
     state: directory
+  when: not (devbox_msb_enabled | default(false))
 
 - name: Create .ansible/tmp directory for agent user
   ansible.builtin.file:
     path: "/home/{{ dev_user_name }}/.ansible/tmp"
+    owner: "{{ dev_user_name }}"
+    group: "{{ dev_user_name }}"
+    mode: '0700'
+    state: directory
+
+- name: Create .ssh directory for agent user
+  ansible.builtin.file:
+    path: "/home/{{ dev_user_name }}/.ssh"
     owner: "{{ dev_user_name }}"
     group: "{{ dev_user_name }}"
     mode: '0700'
@@ -40,7 +49,7 @@
     cmd: "ssh-keygen -q -t ed25519 -N '' -C paseo-endpoint -f {{ dev_user_endpoint_key }}"
     creates: "{{ dev_user_endpoint_key }}"
   become: true
-  become_user: "{{ dev_name }}"
+  become_user: "{{ dev_user_name }}"
 
 - name: Keep the endpoint key private to the Paseo account
   ansible.builtin.file:
@@ -80,8 +89,8 @@
         export DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$(id -u)/bus"
       fi
 
-      # User local binaries
-      export PATH="$HOME/.local/bin:$PATH"
+      # User local binaries (including Paseo self-updated CLI prefix)
+      export PATH="$HOME/.npm-global/bin:$HOME/.local/bin:$PATH"
     create: true
     owner: "{{ dev_user_name }}"
     group: "{{ dev_user_name }}"
@@ -98,14 +107,6 @@
       if [ -f ~/.bashrc ]; then
         . ~/.bashrc
       fi
-
-- name: Create .ssh directory for agent user
-  ansible.builtin.file:
-    path: "/home/{{ dev_user_name }}/.ssh"
-    owner: "{{ dev_user_name }}"
-    group: "{{ dev_user_name }}"
-    mode: '0700'
-    state: directory
 
 - name: Check if admin authorized_keys exists
   ansible.builtin.stat:

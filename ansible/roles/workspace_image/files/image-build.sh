@@ -16,17 +16,24 @@ SRC="${3:-/var/lib/devbox/images/workspace/src}"
 STATE="${4:-/var/lib/devbox/images/workspace}"
 SANDBOX_USER="${SANDBOX_USER:-devbox}"
 MSB="${MSB:-/opt/microsandbox/bin/msb}"
+MSB_LIBKRUNFW="${MSB_LIBKRUNFW:-/opt/microsandbox/lib/libkrunfw-linux-x86_64.so}"
 MANIFEST="${STATE}/manifest.json"
 TAR="${STATE}/workspace.tar"
+LOCK_FILE="${STATE}/.build.lock"
 
 say() { printf 'image-build: %s\n' "$*" >&2; }
 
+# Serialize concurrent runs (e.g. ansible-playbook vs nightly timer).
+mkdir -p "$STATE"
+exec 9>"$LOCK_FILE"
+flock 9
+
 # The key is the recipe itself: any change to the Dockerfile (a version ARG is in there) or to a
 # copied file changes it, and nothing else does.
-key="$(cd "$SRC" && sha256sum Dockerfile models.json settings.json devbox-warmup.sh verify-tools.sh | sha256sum | awk '{print $1}')"
+key="$(cd "$SRC" && sha256sum Dockerfile models.json settings.json devbox-warmup.sh verify-tools.sh virtiofs-xattr-shim.c | sha256sum | awk '{print $1}')"
 
 image_loaded() {
-  sudo -u "$SANDBOX_USER" -H env MSB_LIBKRUNFW_PATH=/usr/lib/libkrunfw.so \
+  sudo -u "$SANDBOX_USER" -H env MSB_LIBKRUNFW_PATH="$MSB_LIBKRUNFW" \
     "$MSB" image inspect "$TAG" >/dev/null 2>&1 \
     || sudo -u "$SANDBOX_USER" -H "$MSB" image inspect "$TAG" >/dev/null 2>&1
 }
@@ -51,12 +58,16 @@ fi
 
 say "building $TAG (inputs ${key:0:12})"
 cd "$SRC"
-buildah bud --network host --format oci -t "$TAG" . >&2
+build_args=()
+[ "$MODE" = always ] && build_args=(--build-arg "PI_REFRESH=$(date -u +%Y%m%dT%H%M%SZ)")
+buildah bud --network host --format oci "${build_args[@]}" -t "$TAG" . >&2
 rm -f "$TAR"
 buildah push "$TAG" "oci-archive:${TAR}" >/dev/null
 chmod 0644 "$TAR"
 
 say "loading into microsandbox"
+# Reclaim unused prior OCI layers BEFORE loading the new image (prune removes any image with 0 sandboxes).
+sudo -u "$SANDBOX_USER" -H "$MSB" image prune --yes >/dev/null 2>&1 || true
 sudo -u "$SANDBOX_USER" -H "$MSB" image load -i "$TAR" -t "$TAG" >&2
 # No early `exit` in the reader: msb is a Rust binary and aborts on a closed pipe (measured: SIGABRT
 # 134, "failed printing to stdout: Broken pipe"). Read everything, then parse.
@@ -87,4 +98,5 @@ jq -n --arg key "$key" --arg tag "$TAG" --arg digest "$digest" \
         resolved: ($resolved | try fromjson catch {})}' > "$MANIFEST"
 
 rm -f "$TAR"
+buildah rmi --prune >/dev/null 2>&1 || true
 say "$TAG ready (${digest})"

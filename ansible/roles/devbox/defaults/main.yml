@@ -13,13 +13,17 @@ devbox_msb_kvm_group: kvm
 devbox_msb_dev_name: "{{ sandbox_user_name }}"
 
 devbox_workspace_root: "/home/{{ devbox_msb_dev_name }}/work"
-devbox_workspace_pm_memory_dir: "/home/{{ devbox_msb_dev_name }}/pm-memory"
 devbox_workspace_helper: /usr/local/bin/devbox-workspace
 devbox_workspace_unit_dir: "/home/{{ devbox_msb_dev_name }}/.config/systemd/user"
 devbox_workspace_image: devbox/workspace:1
+devbox_workspace_cpus: 4
+devbox_workspace_bot_cpus: 2
 devbox_workspace_memory_mb: 4096
-devbox_workspace_pm_memory_mb: 2048
+devbox_workspace_bot_memory_mb: 2048
 devbox_workspace_docker_disk_gb: 20
+devbox_workspace_max_sandboxes: 8
+devbox_git_user_name: "Devbox Agent"
+devbox_git_user_email: "devbox-agent@local"
 
 # Loopback-only SSH endpoints dialed by Paseo's devbox-wrap (never exposed on LAN).
 devbox_workspace_ssh_host: "127.0.0.1"
@@ -36,4 +40,4 @@ devbox_orchestrator_endpoint_key: "{{ dev_user_endpoint_key | default('/home/' ~
 
 # Optional internal root CA for self-hosted forges.
 devbox_internal_ca_src: ""
-devbox_internal_ca_name: infra-services-ca
+devbox_internal_ca_name: devbox-internal-ca

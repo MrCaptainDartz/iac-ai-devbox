@@ -10,14 +10,15 @@ Type=simple
 User={{ paseo_server_user }}
 Group={{ paseo_server_user }}
 Environment=HOME={{ paseo_server_user_home }}
-Environment=PATH=/opt/paseo-bin:{{ paseo_server_node_root }}/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+Environment=NPM_CONFIG_PREFIX={{ paseo_server_npm_prefix }}
+Environment=PATH=/opt/paseo-bin:{{ paseo_server_npm_prefix }}/bin:{{ paseo_server_node_root }}/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 Environment=PASEO_HOME={{ paseo_server_user_home }}/.paseo
 Environment=PASEO_LISTEN={{ paseo_server_listen_list }}
 Environment=PASEO_WEB_UI_ENABLED=true
 Environment=PASEO_RELAY_ENABLED=false
 EnvironmentFile={{ paseo_server_config_dir }}/daemon.env
 WorkingDirectory={{ paseo_server_user_home }}
-ExecStart={{ paseo_server_node_root }}/bin/paseo daemon run
+ExecStart={{ paseo_server_bin }} daemon run
 Restart=always
 RestartSec=5
 

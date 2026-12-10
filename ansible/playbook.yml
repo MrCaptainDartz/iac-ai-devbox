@@ -6,6 +6,7 @@
     - name: Default the agent account name when the deployment did not set it
       ansible.builtin.set_fact:
         dev_name: "{{ dev_name | default('dev') }}"
+      tags: [always]
 
     - name: Wait for cloud-init to finish its initial setup
       ansible.builtin.wait_for:
@@ -100,30 +101,42 @@
       when: git_broker_enabled | default(false)
 
   roles:
-    - system_timezone
-    - essential_packages
-    - developer_config
-    - security_hardening
-    - dev_user
+    - role: system_timezone
+      tags: [base]
+    - role: essential_packages
+      tags: [base]
+    - role: security_hardening
+      tags: [security]
+    - role: dev_user
+      tags: [base, users]
     # Sandbox account owns /dev/kvm, msb, and forge tokens; must exist before git_broker/devbox.
     - role: sandbox_user
       when: devbox_msb_enabled | default(false)
-    - firewall
+      tags: [base, users, devbox]
+    - role: firewall
+      tags: [firewall, security]
     # Loaded before any agent-zone service starts.
-    - dev_egress
-    - uv
+    - role: dev_egress
+      tags: [egress, security]
+    - role: uv
+      tags: [inference]
     - role: ollama
       when: ollama_enabled | default(true)
-    - inference_gateway
-    - git_broker
+      tags: [inference, ollama]
+    - role: inference_gateway
+      tags: [inference, gateway]
+    - role: git_broker
+      tags: [git_broker]
     # Deployed before workspace_image and paseo_server so msb and helper scripts exist first.
     - role: devbox
       when: devbox_msb_enabled | default(false)
+      tags: [devbox]
     - role: workspace_image
       when: devbox_msb_enabled | default(false)
+      tags: [image]
     - role: paseo_server
       when: paseo_server_enabled | default(false)
-    - dev_audit
+      tags: [paseo]
   post_tasks:
     - name: Check if a reboot is required
       ansible.builtin.stat:

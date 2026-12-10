@@ -105,7 +105,7 @@
     fail_msg: "The agent zone reached the provider port: the gateway is not the only path to a model."
   when: inference_gateway_enabled | default(true)
 
-# Code microVMs remain blocked from port 6767 by msb network rules.
+# Worker microVMs remain blocked from port 6767 by msb network rules.
 - name: Probe the Paseo Web UI / API health on loopback
   ansible.builtin.command:
     cmd: "curl -sS -o /dev/null -w '%{http_code}' -m 5 http://127.0.0.1:{{ paseo_server_port | default(6767) }}/"
@@ -177,12 +177,19 @@
   when: inference_gateway_enabled | default(true)
 
 # Run as the sandbox user so meta.json is readable and later loops cannot pass vacuously.
+- name: Resolve the sandbox account UID
+  ansible.builtin.command:
+    cmd: "id -u {{ audit_sandbox_user }}"
+  register: audit_sandbox_uid_cmd
+  changed_when: false
+  when: devbox_msb_enabled | default(false)
+
 - name: List the live workspaces
   ansible.builtin.command:
     cmd: "{{ audit_workspace_helper }} ls --json"
   become_user: "{{ audit_sandbox_user }}"
   environment:
-    XDG_RUNTIME_DIR: "/run/user/{{ audit_sandbox_uid | default('0') }}"
+    XDG_RUNTIME_DIR: "/run/user/{{ audit_sandbox_uid_cmd.stdout | default('0') | trim }}"
     MSB_LIBKRUNFW_PATH: "{{ audit_msb_libkrunfw }}"
   register: audit_workspaces
   changed_when: false
@@ -198,16 +205,17 @@
       probe below would pass on an empty list.
   when: devbox_msb_enabled | default(false)
 
-# Verify the baked toolchain inside each live microVM with its real mounts and env.
+# Verify the baked toolchain inside each running microVM with its real mounts and env.
 - name: Run the toolchain's self-check inside every live workspace
   ansible.builtin.command:
     cmd: >-
-      {{ audit_msb_path }} exec {{ item.instance }} -- /usr/local/bin/verify-tools
+      {{ audit_workspace_helper }} exec {{ item.instance }} -- /usr/local/bin/verify-tools
   become: true
   become_user: "{{ audit_sandbox_user }}"
   environment:
+    XDG_RUNTIME_DIR: "/run/user/{{ audit_sandbox_uid_cmd.stdout | default('0') | trim }}"
     MSB_LIBKRUNFW_PATH: "{{ audit_msb_libkrunfw }}"
-  loop: "{{ (audit_workspaces.stdout | default('[]') | from_json) if (audit_workspaces.rc | default(1) == 0) else [] }}"
+  loop: "{{ ((audit_workspaces.stdout | default('[]') | from_json) | selectattr('state', 'equalto', 'running') | list) if (audit_workspaces.rc | default(1) == 0) else [] }}"
   loop_control:
     label: "{{ item.instance }}"
   register: audit_workspace_tools
@@ -234,7 +242,7 @@
   register: audit_probe_workspace
   changed_when: false
   failed_when: false
-  loop: "{{ (audit_workspaces.stdout | default('[]') | from_json) if (audit_workspaces.rc | default(1) == 0) else [] }}"
+  loop: "{{ ((audit_workspaces.stdout | default('[]') | from_json) | selectattr('state', 'equalto', 'running') | list) if (audit_workspaces.rc | default(1) == 0) else [] }}"
   loop_control:
     label: "{{ item.instance }}"
   when:
@@ -453,21 +461,6 @@
       The Paseo runtime's unit is off its declared shape: {{ audit_paseo_hardening.stdout }}.
   when: paseo_server_enabled | default(false)
 
-- name: Read the loaded audit rules
-  ansible.builtin.command:
-    cmd: auditctl -l
-  register: audit_rules
-  changed_when: false
-  failed_when: false
-  when: audit_dev_audit_enabled | bool
-
-- name: Assert the agent execve audit trail is loaded
-  ansible.builtin.assert:
-    that:
-      - audit_rules.stdout is search('dev-exec')
-    fail_msg: "The dev-exec audit rules are not loaded."
-  when: audit_dev_audit_enabled | bool
-
 - name: Check the journal is persistent and bounded
   ansible.builtin.shell:
     cmd: >-
@@ -482,21 +475,6 @@
     that:
       - audit_journald.rc | default(1) == 0
     fail_msg: "The journal is not persistent, or has no SystemMaxUse bound."
-
-- name: Check the local audit monitor timer
-  ansible.builtin.command:
-    cmd: "systemctl is-active {{ dev_audit_monitor_service | default('dev-audit-monitor') }}.timer"
-  register: audit_monitor_timer
-  changed_when: false
-  failed_when: false
-  when: audit_dev_audit_enabled | bool
-
-- name: Assert the local audit monitor runs
-  ansible.builtin.assert:
-    that:
-      - audit_monitor_timer.stdout | trim == 'active'
-    fail_msg: "The local audit monitor timer is not active."
-  when: audit_dev_audit_enabled | bool
 
 - name: Probe the gateway admin routes from the agent zone
   ansible.builtin.shell:
@@ -531,19 +509,6 @@
       An administration route answered the agent with a 2xx:
       {{ audit_gateway_admin.stdout_lines }}.
   when: inference_gateway_enabled | default(true)
-
-- name: Read the recent local audit alerts
-  ansible.builtin.command:
-    cmd: journalctl -q --no-pager -t audit-alert --since "-24 hours"
-  register: audit_alerts
-  changed_when: false
-  failed_when: false
-  when: audit_dev_audit_enabled | bool
-
-- name: Report the recent local audit alerts
-  ansible.builtin.debug:
-    msg: "{{ audit_alerts.stdout_lines | default([]) | length | ternary(audit_alerts.stdout_lines, 'no alert in the last 24 hours') }}"
-  when: audit_dev_audit_enabled | bool
 
 - name: Ask the Paseo account to reach a token through the helper
   ansible.builtin.command:
@@ -580,11 +545,11 @@
     fail_msg: "Paseo server is not active (state={{ audit_paseo_active.stdout | default('?') }})."
   when: paseo_server_enabled | default(false)
 
-- name: Assert Paseo UFW port is not open to Anywhere
+- name: Assert Paseo port is not exposed in UFW (SSH-only loopback daemon)
   ansible.builtin.assert:
     that:
-      - audit_ufw.stdout is not search('^' ~ (paseo_server_port | default(6767) | string) ~ '/tcp\\s+ALLOW\\s+Anywhere', multiline=True)
-    fail_msg: "UFW exposes Paseo port {{ paseo_server_port | default(6767) }}/tcp to Anywhere instead of a scoped CIDR."
+      - audit_ufw.stdout is not search('^' ~ (paseo_server_port | default(6767) | string) ~ '/tcp\\s+ALLOW', multiline=True)
+    fail_msg: "UFW exposes Paseo port {{ paseo_server_port | default(6767) }}/tcp; Paseo must stay loopback-only over SSH."
   when: paseo_server_enabled | default(false)
 
 - name: Check sandbox home permissions are traverse-only (0710)

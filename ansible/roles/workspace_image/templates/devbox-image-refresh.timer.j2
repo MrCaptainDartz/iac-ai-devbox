@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily refresh of Devbox workspace OCI image at 04:00
+
+[Timer]
+OnCalendar={{ workspace_image_refresh_calendar }}
+RandomizedDelaySec=10m
+Persistent=false
+
+[Install]
+WantedBy=timers.target

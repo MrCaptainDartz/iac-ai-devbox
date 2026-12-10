@@ -1,0 +1,11 @@
+[Unit]
+Description=Refresh Devbox workspace OCI image (Pi & extensions latest)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+Environment=SANDBOX_USER={{ sandbox_user_name }}
+ExecStart={{ workspace_image_builder }} always {{ workspace_image_tag }} {{ workspace_image_state_dir }}/src {{ workspace_image_state_dir }}
+Nice=10
+IOSchedulingClass=idle

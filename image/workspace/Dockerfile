@@ -8,19 +8,19 @@ ENV DEBIAN_FRONTEND=noninteractive
 # Base system and Docker daemon (per-workspace storage via msb --mount-owned).
 RUN apt-get update -qq \
  && apt-get install -y -qq --no-install-recommends \
-      bash ca-certificates coreutils curl file git git-lfs gnupg jq less \
+      bash ca-certificates coreutils curl fd-find file git git-lfs gnupg jq less \
       openssh-client procps python3 python3-venv python3-pip \
-      ripgrep unzip vim-tiny xz-utils build-essential make \
+      ripgrep unzip nano xz-utils build-essential make \
       docker.io containerd iptables \
  && apt-get clean \
  && rm -rf /var/lib/apt/lists/* \
+ && ln -sf /usr/bin/fdfind /usr/local/bin/fd \
  && git lfs install --system --skip-repo \
  && mkdir -p /root/.ssh /workspace \
  && chmod 700 /root/.ssh
 
-# Node tarball (checksum-verified) plus Pi and ast-grep via npm.
+# Node tarball (checksum-verified) and ast-grep via npm (cached across nightly Pi refreshes).
 ARG NODE_VERSION=22.23.5
-ARG PI_VERSION=1.8.0
 ARG ASTGREP_VERSION=0.51.2
 RUN node_archive="node-v${NODE_VERSION}-linux-x64.tar.xz" \
  && mkdir -p /tmp/node \
@@ -33,7 +33,6 @@ RUN node_archive="node-v${NODE_VERSION}-linux-x64.tar.xz" \
  && cd / && rm -rf /tmp/node \
  && npm config set fund false --global \
  && npm config set update-notifier false --global \
- && npm install --global --no-audit --no-fund "@earendil-works/pi-coding-agent@${PI_VERSION}" \
  && npm install --global --no-audit --no-fund "@ast-grep/cli@${ASTGREP_VERSION}" \
  && npm cache clean --force
 
@@ -67,18 +66,35 @@ RUN set -eu; cd /tmp; \
  && ln -sf /opt/ansible-lint/bin/ansible-lint /usr/local/bin/ansible-lint \
  && ln -sf /opt/ansible-lint/bin/ansible-playbook /usr/local/bin/ansible-playbook
 
-# Pre-install default non-interactive Pi packages from settings.json.
+# Fast-moving layer: Pi (latest) + extensions; PI_REFRESH busts only this layer on nightly rebuilds.
+ARG PI_VERSION=latest
+ARG PI_REFRESH=static
 COPY settings.json /tmp/settings.json
-RUN set -eu; jq -r '.packages[]' /tmp/settings.json | while read -r pkg; do pi install "$pkg"; done
+RUN set -eu; : "${PI_REFRESH}"; \
+    npm install --global --no-audit --no-fund "@earendil-works/pi-coding-agent@${PI_VERSION}" \
+ && jq -r '.packages[]' /tmp/settings.json | while read -r pkg; do pi install "$pkg"; done \
+ && mkdir -p /opt/pi-ask-user \
+ && npm install --prefix /opt/pi-ask-user --no-audit --no-fund "@juicesharp/rpiv-ask-user-question" \
+ && npm cache clean --force \
+ && mv /usr/local/bin/pi /usr/local/bin/pi-real \
+ && printf '#!/bin/sh\ncase "${1:-}" in install|remove|update|list|config|--version|-v|--help|-h) exec /usr/local/bin/pi-real "$@" ;; esac\nif [ "${DEVBOX_NO_ASK_USER:-0}" != "1" ] && [ -d /opt/pi-ask-user/node_modules/@juicesharp/rpiv-ask-user-question ]; then\n  exec /usr/local/bin/pi-real --extension /opt/pi-ask-user/node_modules/@juicesharp/rpiv-ask-user-question "$@"\nfi\nexec /usr/local/bin/pi-real "$@"\n' > /usr/local/bin/pi \
+ && chmod 0755 /usr/local/bin/pi
 
 # Pi targets host.microsandbox.internal (host inference gateway); verify-tools checks the image.
 COPY models.json /root/.pi/agent/models.json
 COPY devbox-warmup.sh /usr/local/bin/devbox-warmup
 COPY verify-tools.sh /usr/local/bin/verify-tools
-RUN chmod 0600 /root/.pi/agent/models.json \
- && chmod 0755 /usr/local/bin/devbox-warmup /usr/local/bin/verify-tools \
+COPY virtiofs-xattr-shim.c /tmp/virtiofs-xattr-shim.c
+RUN gcc -shared -fPIC -O2 /tmp/virtiofs-xattr-shim.c -o /usr/local/lib/virtiofs-xattr-shim.so -ldl \
+ && rm -f /tmp/virtiofs-xattr-shim.c \
+ && printf '#!/bin/sh\nexec env LD_PRELOAD=/usr/local/lib/virtiofs-xattr-shim.so /bin/ls "$@"\n' > /usr/local/bin/ls \
+ && chmod 0600 /root/.pi/agent/models.json \
+ && chmod 0755 /usr/local/bin/devbox-warmup /usr/local/bin/verify-tools /usr/local/bin/ls \
  && install -m 0600 /tmp/settings.json /root/.pi/agent/settings.json \
  && rm -f /tmp/settings.json \
+ && git config --system init.defaultBranch main \
+ && git config --system pull.rebase false \
+ && git config --system core.editor nano \
  && verify-tools
 
 WORKDIR /workspace

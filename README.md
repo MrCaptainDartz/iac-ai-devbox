@@ -25,7 +25,7 @@ Every secret and capability is isolated in its own Linux account or microVM boun
 | **`devbox`** *(host account)* | Owns KVM microVMs (`msb`) & workspaces | `/dev/kvm`, `/etc/devbox/<forge>.token` (`0640`), workspace clones | Forge SSH account key, LLM provider keys, Paseo DB/password |
 | **`git-broker`** *(host account)* | Loopback SSH Git relay (`127.0.0.1:2222`) | Forge machine-account SSH key (`0700`) | Forge API tokens, microVMs, LLM keys |
 | **`infer-gateway`** *(host account)* | Loopback LiteLLM proxy (`127.0.0.1:4000`) | LLM / Ollama `:cloud` credentials (`0700`) | Forge keys, microVMs, Paseo |
-| **`Worker` microVM** *(KVM guest)* | Autonomous coding + Docker | Ephemeral 1-repo relay SSH key + placeholder `FORGE_TOKEN` (substituted *outside* the VM only toward the forge) | Real forge SSH key, real forge token, LLM keys, LAN, Paseo `6767`, other repos |
+| **`Worker` microVM** *(KVM guest)* | Autonomous coding + Docker | Ephemeral 1-repo relay SSH key + optional placeholder `FORGE_TOKEN` (substituted *outside* the VM only toward the forge) | Real forge SSH key, real forge token, LLM keys, LAN, Paseo `6767`, other repos over SSH *(scope `FORGE_TOKEN` on the forge if HTTPS/API is enabled)* |
 | **`Bot` microVM** *(KVM guest)* | 24/7 orchestrator / planner | Persistent `/workspace`, read-only `/projects:ro` mirrors, Paseo MCP token (with `create_workspace` hidden) | Any Git push key, any forge token, LLM keys, LAN, `PASEO_PASSWORD`, creating `Bot` workspaces |
 
 ---

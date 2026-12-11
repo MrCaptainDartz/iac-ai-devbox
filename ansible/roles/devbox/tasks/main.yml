@@ -30,7 +30,9 @@
   loop: "{{ devbox_forge_tokens.results | default([]) }}"
   loop_control:
     label: "{{ item.item.name | default('?') }}"
-  when: not (item.stat.exists | default(false))
+  when:
+    - not (item.skipped | default(false))
+    - not (item.stat.exists | default(false))
 
 - name: Install each forge's API token where the workspace helper reads it
   ansible.builtin.copy:

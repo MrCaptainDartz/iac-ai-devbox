@@ -7,7 +7,7 @@ audit_msb_path: "{{ devbox_msb_binary | default('/opt/microsandbox/bin/msb') }}"
 audit_msb_libkrunfw: "{{ devbox_msb_libkrunfw | default('/opt/microsandbox/lib/libkrunfw-linux-x86_64.so') }}"
 audit_workspace_helper: "{{ devbox_workspace_helper | default('/usr/local/bin/devbox-workspace') }}"
 audit_relay_path: "{{ git_broker_relay | default('/opt/git-broker/bin/relay') }}"
-audit_inference_alias: "{{ (inference_gateway_models | default(['author'], true) | first).alias | default('author') }}"
+audit_inference_alias: "{{ (inference_gateway_models | default([{'alias': 'author'}], true) | first).alias | default('author') }}"
 
 audit_public_expected_ports:
   - "22"

@@ -9,7 +9,11 @@ LOCK="{{ git_broker_config_dir }}/.authorized_keys.lock"
 RELAY="{{ git_broker_relay }}"
 BROKER_USER="{{ git_broker_user }}"
 MARKER="devbox:"
+WORK_ROOT="{{ devbox_workspace_root | default('/home/' ~ git_broker_sandbox_user ~ '/work') }}"
+{% raw %}
 CLEANUP_FILES=()
+trap 'exit 143' TERM
+trap 'exit 130' INT
 trap '(( ${#CLEANUP_FILES[@]} )) && rm -f "${CLEANUP_FILES[@]}" || true' EXIT
 
 die() { echo "devbox-relay-key: $*" >&2; exit 1; }
@@ -60,6 +64,7 @@ case "${1:-}" in
     forge_ok "$forge" || die "forge '$forge' is not declared in $FORGES"
     repo_ok "$repo" || die "repo must be owner/name (letters, digits, '.', '_', '-')"
     [ -f "$pubkey" ] && [ ! -L "$pubkey" ] && [ -r "$pubkey" ] || die "pubkey must be a readable regular file"
+    [[ "$(realpath -- "$pubkey")" == "$WORK_ROOT/"* ]] || die "pubkey must reside under $WORK_ROOT"
 
     # Copy a single size-bounded line into a root-owned temp file before parsing/validating.
     pub_tmp="$(mktemp /tmp/devbox-relay-pub.XXXXXX)"
@@ -127,3 +132,4 @@ PY
 
   *) usage ;;
 esac
+{% endraw %}

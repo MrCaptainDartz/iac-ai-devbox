@@ -203,6 +203,8 @@ dest="$PROJECTS_ROOT/$forge/$repo"
 out="$(sudo -n -u "$SANDBOX_USER" "$HELPER" import --forge "$forge" --repo "$repo")"
 slug="$(printf '%s' "$out" | jq -r '.slug')"
 src="$(printf '%s' "$out" | jq -r '.path')"
+trap 'exit 143' TERM
+trap 'exit 130' INT
 trap 'sudo -n -u "$SANDBOX_USER" "$HELPER" cleanup-import "$slug" >/dev/null 2>&1 || true' EXIT
 
 mkdir -p "$(dirname "$dest")"

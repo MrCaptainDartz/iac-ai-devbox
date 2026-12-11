@@ -213,6 +213,7 @@
 - name: Let the agent zone register a session key, and only that
   ansible.builtin.copy:
     content: |
+      Defaults:{{ git_broker_sandbox_user }} env_reset, !setenv
       {{ git_broker_sandbox_user }} ALL=(root) NOPASSWD: {{ git_broker_relay_key_helper }} add *, \
         {{ git_broker_relay_key_helper }} rm *, {{ git_broker_relay_key_helper }} list
     dest: "/etc/sudoers.d/devbox-relay-key"

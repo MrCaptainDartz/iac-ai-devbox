@@ -59,6 +59,8 @@ rollback() {
   for parent in $MADE_PARENTS; do rmdir "$parent" 2>/dev/null || true; done
   exit "$rc"
 }
+trap 'exit 143' TERM
+trap 'exit 130' INT
 trap rollback EXIT
 
 usage() {
@@ -249,14 +251,14 @@ cmd_create() {
   mkdir -p "$sessions" "$ROOT/$owner/$name"
   chgrp "$SHARED_GROUP" "$ROOT/$owner" "$ROOT/$owner/$name" "$dir" "$sb" "$sessions"
   chmod 0750 "$ROOT/$owner" "$ROOT/$owner/$name" "$dir" "$sb"
-  chmod 2770 "$sessions"
+  chmod 3770 "$sessions"
   jq -n --arg repo "$repo" --arg mode "$mode" --arg forge "$forge" --arg url "$url" \
         --arg branch "$branch" --arg instance "$instance" --arg port "$port" \
         --arg root "$clone" --arg sessions "$sessions" --arg key "$ENDPOINT_KEY" --arg dir "$dir" \
-        --arg image "$IMAGE" --arg created "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+        --arg image "$IMAGE" --arg created "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg pid "$$" \
         '{repo: $repo, mode: $mode, forge: $forge, url: $url, branch: $branch, sha: "", instance: $instance,
           port: ($port | tonumber), projectRoot: $root, sessionsDir: $sessions, keyFile: $key, dir: $dir,
-          created: $created, image: $image, imageDigest: "pending", creating: true}' \
+          created: $created, image: $image, imageDigest: "pending", creating: true, creatorPid: ($pid | tonumber)}' \
     > "$dir/meta.json.tmp" && mv -f "$dir/meta.json.tmp" "$dir/meta.json"
   ROLLBACK=1; MADE_DIR="$dir"; MADE_PARENTS="$ROOT/$owner/$name $ROOT/$owner"
   exec 8>&-
@@ -378,20 +380,23 @@ cmd_import() {
   local slug="imp$(date +%s)$$"; slug="${slug:0:28}"
   local staging="$IMPORTS_DIR/$slug" key="$IMPORTS_DIR/$slug/id_ed25519" clone="$IMPORTS_DIR/$slug/repo"
   mkdir -p "$staging"
+  ROLLBACK=1; MADE_DIR="$staging"
   chgrp "$SHARED_GROUP" "$IMPORTS_DIR" "$staging"
   chmod 0750 "$IMPORTS_DIR" "$staging"
 
   ssh-keygen -q -t ed25519 -N '' -C "devbox-import:$slug" -f "$key"
-  sudo -n "$RELAY_KEY_HELPER" add "$slug" "$forge" "$repo.git" "$key.pub" >&2 || { rm -rf "$staging"; die "could not register import key" 3; }
+  sudo -n "$RELAY_KEY_HELPER" add "$slug" "$forge" "$repo.git" "$key.pub" >&2 || die "could not register import key" 3
+  MADE_SESSION="$slug"
 
-  local ssh_cmd="ssh -i $key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$RELAY_KNOWN_HOSTS -p $RELAY_PORT"
+  local ssh_cmd="ssh -i $key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$RELAY_KNOWN_HOSTS -o ConnectTimeout=15 -p $RELAY_PORT"
   local clone_rc=0
   GIT_LFS_SKIP_SMUDGE=1 GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="$ssh_cmd" \
-    git -c core.hooksPath=/dev/null clone --quiet "ssh://git-broker@$RELAY_HOST:$RELAY_PORT/$repo.git" "$clone" >&2 || clone_rc=$?
+    timeout -s TERM 45 git -c core.hooksPath=/dev/null clone --quiet "ssh://git-broker@$RELAY_HOST:$RELAY_PORT/$repo.git" "$clone" >&2 || clone_rc=$?
 
   sudo -n "$RELAY_KEY_HELPER" rm "$slug" >/dev/null 2>&1 || true
+  MADE_SESSION=""
   rm -f "$key" "$key.pub"
-  [ "$clone_rc" -eq 0 ] || { rm -rf "$staging"; die "import clone failed for $forge:$repo" 3; }
+  [ "$clone_rc" -eq 0 ] || die "import clone failed for $forge:$repo" 3
 
   local fhost fport fuser
   fhost="$(forge_detail "$forge" 2)"; fport="$(forge_detail "$forge" 3)"; fuser="$(forge_detail "$forge" 4)"
@@ -399,6 +404,7 @@ cmd_import() {
   safe_git -C "$clone" config core.hooksPath /nonexistent-hooks
   chgrp -R "$SHARED_GROUP" "$clone"
   chmod -R g+rX "$clone"
+  ROLLBACK=0
   jq -n --arg slug "$slug" --arg path "$clone" --arg repo "$repo" --arg forge "$forge" '{slug: $slug, path: $path, repo: $repo, forge: $forge}'
 }
 
@@ -416,7 +422,10 @@ cmd_destroy() {
   local dir; dir="$(find_instance "$instance")"
   [ -n "$dir" ] || { exec 8>&-; say "unknown instance: $instance"; exit 0; }
   if [ "$(meta_get '.creating // false' "$dir" 2>/dev/null || echo false)" = "true" ]; then
-    exec 8>&-; die "instance '$instance' is currently being created" 3
+    local cpid; cpid="$(meta_get '.creatorPid // 0' "$dir" 2>/dev/null || echo 0)"
+    if [[ "$cpid" =~ ^[0-9]+$ ]] && [ "$cpid" -gt 0 ] && kill -0 "$cpid" 2>/dev/null; then
+      exec 8>&-; die "instance '$instance' is currently being created (pid $cpid)" 3
+    fi
   fi
 
   # Never run host-side git on a guest-writable clone.
@@ -446,13 +455,18 @@ cmd_resume() {
   instance_ok "$instance" || die "instance must match [a-z0-9][a-z0-9-]*" 2
   local dir; dir="$(find_instance "$instance")"
   [ -n "$dir" ] || die "unknown instance: $instance"
-  local forge; forge="$(meta_get .forge "$dir")"
-  run_msb_with_forge "$forge" "$MSB" resume "$instance" >/dev/null 2>&1 || run_msb_with_forge "$forge" "$MSB" start "$instance" >&2
+  local forge list_out; forge="$(meta_get .forge "$dir")"
+  run_msb_with_forge "$forge" "$MSB" resume "$instance" >/dev/null 2>&1 \
+    || run_msb_with_forge "$forge" "$MSB" start "$instance" >&2 || true
+  list_out="$("$MSB" list 2>/dev/null || true)"
+  [ "$(printf '%s\n' "$list_out" | awk -v n="$instance" '$1 == n { print $3 }')" = "running" ] \
+    || die "microVM $instance is not running" 3
   if [ "$(meta_get '.mode // "worker"' "$dir")" = "worker" ]; then
     run_msb_with_forge "$forge" "$MSB" exec "$instance" -- sh -c 'nohup /usr/local/bin/devbox-warmup >/var/log/devbox-warmup.log 2>&1 </dev/null &' </dev/null >&2 || true
   fi
   systemctl --user start "devbox-workspace@$instance" >&2
   sleep 1
+  systemctl --user is-active --quiet "devbox-workspace@$instance" || die "SSH endpoint failed to come up for $instance" 3
   json_connection "$dir"
 }
 

@@ -14,17 +14,22 @@ GLOBAL_VALUE_OPTS = {"-c", "--config-env", "--namespace", "--super-prefix", "--a
 REPO_ARG_SUBCMDS = {"clone", "fetch", "pull", "ls-remote", "archive", "bundle", "submodule"}
 UNSAFE_HOST_ENV = (
     "GIT_SSH", "GIT_SSH_COMMAND", "GIT_EXTERNAL_DIFF", "GIT_PAGER", "GIT_EDITOR",
-    "GIT_ASKPASS", "GIT_EXEC_PATH", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT",
+    "GIT_ASKPASS", "GIT_EXEC_PATH", "GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT",
     "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_TEMPLATE_DIR", "GIT_PROXY_COMMAND",
+    "GIT_SEQUENCE_EDITOR", "GIT_UPLOAD_PACK", "GIT_RECEIVE_PACK", "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY", "PAGER", "EDITOR", "VISUAL", "SSH_ASKPASS",
 )
 UNSAFE_CONFIG_EXACT = {
     "core.fsmonitor", "core.hookspath", "core.sshcommand", "core.editor", "core.pager",
     "core.askpass", "core.gitproxy", "core.alternaterefscommand", "http.proxy", "sequence.editor",
+    "web.browser", "help.browser",
 }
 UNSAFE_CONFIG_PREFIXES = (
-    "credential.", "gpg.", "diff.", "pager.", "filter.", "alias.", "protocol.",
+    "credential.", "gpg.", "diff.", "difftool.", "merge.", "mergetool.", "pager.",
+    "filter.", "alias.", "protocol.", "remote.", "http.", "url.", "browser.",
     "uploadpack.", "receivepack.", "include.", "includeif.",
 )
+UNSAFE_SUBCMD_FLAGS = ("--upload-pack", "--receive-pack", "--exec")
 
 
 def abs_lex(p: str, base: str | None = None) -> str:
@@ -97,7 +102,7 @@ def parse_global_git_opts(args: list[str]) -> tuple[list[str], list[str], bool]:
                 norm[i] = f"{prefix}{rp}"
                 break
         else:
-            if a == "--config-env" or a.startswith("--config-env="):
+            if a in ("--config-env", "--exec-path") or a.startswith(("--config-env=", "--exec-path=")):
                 has_unsafe_cfg = True
             elif a == "-c" and i + 1 < len(norm):
                 if is_unsafe_config_kv(norm[i + 1]):
@@ -109,12 +114,22 @@ def parse_global_git_opts(args: list[str]) -> tuple[list[str], list[str], bool]:
                 i += 2
                 continue
         i += 1
-    # Check repository path/URL arguments only for subcommands that read another repository.
+    # Check repository path/URL arguments (absolute or relative) for subcommands reading another repo.
     if i < len(norm) and norm[i] in REPO_ARG_SUBCMDS:
         for tok in norm[i + 1 :]:
+            if tok == "--":
+                continue
+            if any(tok == f or tok.startswith(f + "=") for f in UNSAFE_SUBCMD_FLAGS):
+                has_unsafe_cfg = True
+                continue
+            if tok.startswith("-"):
+                continue
             candidate = tok[7:] if tok.startswith("file://") else tok
-            if WORK_ROOT in candidate:
-                paths.append(check_boundary(candidate, cur_dir))
+            if "://" in candidate:
+                continue
+            resolved = check_boundary(candidate, cur_dir)
+            if path_in(resolved, WORK_ROOT):
+                paths.append(resolved)
     return paths, norm, has_unsafe_cfg
 
 

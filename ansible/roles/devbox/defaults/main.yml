@@ -22,6 +22,7 @@ devbox_workspace_memory_mb: 4096
 devbox_workspace_bot_memory_mb: 2048
 devbox_workspace_docker_disk_gb: 20
 devbox_workspace_max_sandboxes: 8
+devbox_workspace_max_archived: 8
 devbox_git_user_name: "Devbox Agent"
 devbox_git_user_email: "devbox-agent@local"
 

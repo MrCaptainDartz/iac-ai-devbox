@@ -37,6 +37,7 @@ interface SandboxRecord {
   url?: string;
   branch: string;
   state?: string;
+  archived?: boolean;
   createdAt: string;
 }
 type StateMap = Record<string, SandboxRecord>;
@@ -188,6 +189,7 @@ async function refreshSandboxState(): Promise<StateMap> {
         ...(item.url ? { url: item.url } : {}),
         branch: item.branch,
         ...(item.state ? { state: item.state } : {}),
+        ...(item.archived ? { archived: true } : {}),
         createdAt: item.created ?? new Date().toISOString(),
       };
     }
@@ -225,10 +227,10 @@ function requireSandboxOrThrow(record: SandboxRecord | null, cwd: string | null 
 async function ensureSandboxRunning(record: SandboxRecord): Promise<SandboxRecord> {
   // Check actual msb VM state as well as TCP: `msb ssh serve` stays listening even when the VM is stopped.
   const fresh = (await refreshSandboxState())[record.projectRoot] ?? record;
-  if (fresh.state === "running" && (await isTcpReachable(fresh.port))) return fresh;
+  if (!fresh.archived && fresh.state === "running" && (await isTcpReachable(fresh.port))) return fresh;
   const parsed = JSON.parse(await runHelper(["resume", fresh.instance], 25_000)) as { connection?: { port?: number }; port?: number };
   const port = parsed.connection?.port ?? parsed.port ?? fresh.port;
-  const updated: SandboxRecord = { ...fresh, port, state: "running" };
+  const updated: SandboxRecord = { ...fresh, port, state: "running", archived: false };
   const state = readState();
   state[fresh.projectRoot] = updated;
   writeState(state);
@@ -361,6 +363,25 @@ async function runDeleteProject(
 ): Promise<{ deleted: string; projectId: string | null }> {
   const target = resolve(PROJECTS_ROOT, project);
   if (!isInside(target, PROJECTS_ROOT)) throw new Error(`Invalid project path: ${project}`);
+  // Destroy all project sandboxes first so failures keep the project and mirror intact for retry.
+  const [forge, owner, name] = project.split("/");
+  const repo = `${owner}/${name}`;
+  const liveList = JSON.parse(await runHelper(["ls", "--json"], 10_000)) as Array<{ instance: string; forge: string; repo: string }>;
+  const destroyErrors: string[] = [];
+  let destroyed = 0;
+  for (const rec of liveList) {
+    if (rec.forge === forge && rec.repo === repo) {
+      await runHelper(["destroy", rec.instance], 25_000)
+        .then(() => { destroyed += 1; })
+        .catch((err) => {
+          destroyErrors.push(`${rec.instance}: ${err instanceof Error ? err.message : String(err)}`);
+        });
+    }
+  }
+  if (destroyed > 0) await refreshSandboxState();
+  if (destroyErrors.length > 0) {
+    throw new Error(`Failed to destroy sandbox(es) before removing project: ${destroyErrors.join("; ")}`);
+  }
   const projectId = await findPaseoProjectIdByPath(target);
   if (projectId) {
     await execFileAsync(PASEO_BIN, ["project", "delete", projectId, "--json"], { timeout: 45_000 });
@@ -691,15 +712,11 @@ export default function contribute(server: PluginServerContext) {
       const instance = (await resolveSandbox(workspace.cwd))?.instance;
       if (!instance) return;
       try {
-        await runHelper(["destroy", instance], 25_000);
+        await runHelper(["archive", instance], 25_000);
       } catch (err) {
-        console.error(`[paseo-msb] failed to destroy sandbox ${instance}:`, err);
+        console.error(`[paseo-msb] failed to archive sandbox ${instance}:`, err);
       }
-      const state = readState();
-      for (const [key, val] of Object.entries(state)) {
-        if (val.instance === instance) delete state[key];
-      }
-      writeState(state);
+      await refreshSandboxState();
     }),
   );
 

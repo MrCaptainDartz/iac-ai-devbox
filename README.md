@@ -45,7 +45,7 @@ Proxmox VE VM (Ubuntu, cpu_type = host → /dev/kvm)
 │   ├── /opt/paseo-bin/git (relays any git command on microVM clones INSIDE the microVM — zero host git)
 │   ├── /home/paseo/bot/      (bot project anchor → defaults to `bot` microVM profile)
 │   └── /home/paseo/projects/ (imported repos under `<forge>/<owner>/<name>` → defaults to `worker` profile)
-│       └── sudo -n -u devbox devbox-workspace create|resume|suspend|destroy|import (`exec` & `--allow` forbidden)
+│       └── sudo -n -u devbox devbox-workspace create|archive|resume|suspend|destroy|import (`exec` & `--allow` forbidden)
 │       └── /usr/local/bin/devbox-wrap ──► loopback SSH 127.0.0.1:2300-2399
 │
 ├── Account `devbox` (sandbox owner — /dev/kvm, `msb`, /etc/devbox/*.token 0640 root:devbox, home 0710)
@@ -171,10 +171,10 @@ cat ansible/output/ollama-signin-url.txt
      - **`Bot`** (default for `/home/paseo/bot`, auto-registered in Paseo, UI-only): lean isolated microVM with Paseo `/mcp/agents` control, its own persistent `/workspace`, read-only `/projects/<forge>/<owner>/<name>` access to all imported repos, and `devbox_import_project` / `devbox_sync_projects` / `devbox_create_workspace` (built-in `create_workspace` is hidden via `agents.providers.pi.paseoTools.disabledTools`) — zero access to Git push keys, forge tokens, `PASEO_PASSWORD`, `paseo.db`, or other microVMs' SSH keys. Bots can never create `Bot` workspaces, host worktrees, subagents, or terminals inside a `Bot` microVM.
    - **Interactive vs autonomous Pi**: `rpiv-ask-user-question` is **enabled by default** for all human sessions (Chat Pi, Terminal Pi, and manual `pi` inside a terminal) and **always disabled** on bot-spawned agents (or when you toggle **`Ask questions`** off in the composer).
    - Every Pi agent, terminal, and workspace script transparently runs inside its workspace's microVM via `/usr/local/bin/devbox-wrap` (note: Paseo's worktree setup/teardown hooks do not run since microVMs replace host worktrees; keep `paseo.json` committed in your repo rather than editing it in Paseo's project settings screen).
-   - Archiving the workspace in Paseo (`workspace.archive.after`) destroys the microVM, revokes its relay key (if any), and deletes its workspace directory.
+   - Archiving the workspace in Paseo (`workspace.archive.after`) stops the microVM, revokes its relay key, and keeps up to `devbox_workspace_max_archived` (default `8`) stopped archives so accidental archives can be restored from Paseo's **Archived** bar; older archives beyond the limit are destroyed automatically.
 4. **Run autonomous bots 24/7 (100% isolated in microVMs):**
    - Create a permanent workspace per bot under `/home/paseo/bot` (or select **Bot** on any project).
-   - Each bot keeps its own notes/`AGENTS.md` in `/workspace`, which is bind-mounted from `/home/devbox/work/_bot/<name>/<instance>/repo` on the host VM (so Proxmox VM backups include it as long as the bot workspace is not archived; archiving deletes the directory).
+   - Each bot keeps its own notes/`AGENTS.md` in `/workspace`, which is bind-mounted from `/home/devbox/work/_bot/<name>/<instance>/repo` on the host VM (so Proxmox VM backups include it as long as the bot workspace is kept; evicting an archived bot beyond `devbox_workspace_max_archived` deletes the directory).
    - Each bot reads any repo in `/projects:ro`, syncs mirrors on demand, and spawns isolated `worker` microVMs across repositories via `devbox_create_workspace` + `create_agent`.
 5. **Inspect or clean up sandboxes manually if needed:**
    ```bash

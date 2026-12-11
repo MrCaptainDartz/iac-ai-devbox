@@ -165,7 +165,7 @@ def sync_temp_paths_to_guest(port: str, paths: list[str], sandbox_mode: str) -> 
 
 def rewrite_guest_command(mode: str, cmd: str, args: list[str], sessions_dir: str) -> tuple[str, list[str]]:
     new_cmd, new_args = cmd, list(args)
-    if cmd == "pi" or cmd.endswith("/pi") or cmd.startswith(HOST_NODE_BIN + "/pi"):
+    if cmd == "pi" or cmd.endswith("/pi") or cmd == HOST_NODE_BIN + "/pi":
         new_cmd = GUEST_PI_BIN
         if mode == "agent" and sessions_dir and sessions_dir != "-":
             has_session = any(

@@ -62,7 +62,7 @@
   failed_when: false
   when: >-
     (ollama_signin_required | default(false))
-    or ((ollama_models | default([]) | select('search', ':cloud$') | list | length) > 0)
+    or ((ollama_models | default([]) | select('search', '[:-]cloud$') | list | length) > 0)
 
 - name: Extract Ollama sign-in URL
   ansible.builtin.set_fact:
@@ -119,6 +119,7 @@
   ansible.builtin.command: ollama signin
   register: ollama_verify_signin
   changed_when: false
+  failed_when: false
   when:
     - ollama_signin_required | default(false)
     - ollama_signin_url | default('') | length > 0

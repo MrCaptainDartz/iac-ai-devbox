@@ -29,6 +29,7 @@ export MSB_LIBKRUNFW_PATH={{ devbox_msb_libkrunfw | quote }}
 
 cd /
 export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+export GIT_LFS_SKIP_SMUDGE=1
 unset DBUS_SESSION_BUS_ADDRESS
 
 say() { printf 'devbox-workspace: %s\n' "$*" >&2; }
@@ -38,6 +39,7 @@ die() { printf 'devbox-workspace: %s\n' "$1" >&2; exit "${2:-1}"; }
 safe_git() {
   git -c core.fsmonitor=false -c core.hooksPath=/dev/null -c core.sshCommand=/bin/false \
       -c credential.helper= -c gpg.program=/bin/false -c gpg.ssh.program=/bin/false \
+      -c filter.lfs.smudge= -c filter.lfs.process= -c filter.lfs.clean= -c filter.lfs.required=false \
       -c log.showSignature=false "$@"
 }
 
@@ -55,7 +57,10 @@ rollback() {
   if [ -n "$MADE_SESSION" ]; then
     sudo -n "$RELAY_KEY_HELPER" rm "$MADE_SESSION" >/dev/null 2>&1 || say "warning: relay line for $MADE_SESSION may remain"
   fi
-  [ -n "$MADE_DIR" ] && rm -rf "$MADE_DIR"
+  if [ -n "$MADE_DIR" ]; then
+    chmod -R u+rwx -- "$MADE_DIR" 2>/dev/null || true
+    rm -rf "$MADE_DIR"
+  fi
   for parent in $MADE_PARENTS; do rmdir "$parent" 2>/dev/null || true; done
   exit "$rc"
 }
@@ -436,6 +441,7 @@ cmd_destroy() {
   if [ "$dforge" != "public" ] && [ "$dforge" != "none" ]; then
     sudo -n "$RELAY_KEY_HELPER" rm "$instance" >&2 8>&- || say "warning: relay key already gone"
   fi
+  chmod -R u+rwx -- "$dir" 2>/dev/null || true
   rm -rf "$dir"
   rmdir "$(dirname "$dir")" "$(dirname "$(dirname "$dir")")" 2>/dev/null || true
   exec 8>&-

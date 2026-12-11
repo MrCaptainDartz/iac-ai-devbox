@@ -2,7 +2,12 @@
 Description=Paseo ADE daemon ({{ paseo_server_service_name }})
 Documentation=https://paseo.sh/docs
 # Start behind dev-egress so no child process ever starts unfiltered.
+{% if dev_egress_filter_enabled | default(true) %}
+Requires=dev-egress.service
 After=network-online.target dev-egress.service inference-gateway.service user-runtime-dir@{{ paseo_server_uid.stdout }}.service
+{% else %}
+After=network-online.target inference-gateway.service user-runtime-dir@{{ paseo_server_uid.stdout }}.service
+{% endif %}
 Wants=network-online.target user-runtime-dir@{{ paseo_server_uid.stdout }}.service
 
 [Service]

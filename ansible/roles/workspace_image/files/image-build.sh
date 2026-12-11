@@ -78,7 +78,7 @@ grep -E '^ARG [A-Z_]+_VERSION=' "$SRC/Dockerfile" | sed 's/^ARG //' > "${STATE}/
 printf '{}\n' > "${STATE}/resolved.json"
 resolved="$(buildah from "$TAG" 2>/dev/null || true)"
 if [ -n "$resolved" ]; then
-  buildah run "$resolved" -- /usr/local/bin/verify-tools --json 2>/dev/null \
+  buildah run --network none "$resolved" -- /usr/local/bin/verify-tools --json 2>/dev/null \
     > "${STATE}/resolved.json" || printf '{}\n' > "${STATE}/resolved.json"
   buildah rm "$resolved" >/dev/null 2>&1 || true
   resolved=""

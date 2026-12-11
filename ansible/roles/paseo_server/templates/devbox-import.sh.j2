@@ -56,7 +56,7 @@ sync_one() {
   if [ "$forge" = "public" ]; then
     if ! err="$(GIT_LFS_SKIP_SMUDGE=1 GIT_TERMINAL_PROMPT=0 /usr/bin/git -C "$dest" \
         -c core.hooksPath=/dev/null -c http.followRedirects=false \
-        fetch --prune --quiet origin 2>&1)"; then
+        fetch --prune --quiet origin 9>&- 2>&1)"; then
       printf '%s\n' "$(jq -nc --arg project "$forge/$repo" --arg error "${err:-fetch failed}" '{project:$project,ok:false,error:$error}')"
       return 1
     fi
@@ -184,7 +184,7 @@ if [ -n "$url" ]; then
   dest="$PROJECTS_ROOT/public/$repo"
   [ ! -e "$dest" ] || { echo "devbox-import: $dest already exists" >&2; exit 1; }
   mkdir -p "$(dirname "$dest")"
-  GIT_LFS_SKIP_SMUDGE=1 GIT_TERMINAL_PROMPT=0 /usr/bin/git -c core.hooksPath=/dev/null -c http.followRedirects=false clone --quiet "$url" "$dest"
+  GIT_LFS_SKIP_SMUDGE=1 GIT_TERMINAL_PROMPT=0 /usr/bin/git -c core.hooksPath=/dev/null -c http.followRedirects=false clone --quiet "$url" "$dest" 9>&-
   safe_git -C "$dest" config core.hooksPath /nonexistent-hooks
   fix_parent_perms "$PROJECTS_ROOT/public" "$(dirname "$dest")"
   fix_perms "$dest"

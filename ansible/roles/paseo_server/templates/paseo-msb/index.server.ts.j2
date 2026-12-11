@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
 import { createConnection } from "node:net";
 import { basename, dirname, resolve } from "node:path";
 import { promisify } from "node:util";
@@ -68,8 +68,12 @@ const readForges = (): DeclaredForge[] => {
   return Array.isArray(f) ? (f as DeclaredForge[]) : [];
 };
 
+function realOrResolve(p: string): string {
+  try { return realpathSync(p); } catch { return resolve(p); }
+}
+
 function isInside(child: string, parent: string): boolean {
-  const c = resolve(child), p = resolve(parent);
+  const c = realOrResolve(child), p = realOrResolve(parent);
   return c === p || c.startsWith(`${p}/`);
 }
 
@@ -552,25 +556,34 @@ export default function contribute(server: PluginServerContext) {
             parsedOrigin = { forge: parentSandbox.forge, repo: parentSandbox.repo, label: parentSandbox.repo };
           }
         } else {
-          if (!existsSync(resolve(sourcePath, ".git"))) {
-            throw new Error(`[paseo-msb] Worker profile requires a Git repository in ${sourcePath}.`);
+          // Enforce exact PROJECTS_ROOT/<forge>/<owner>/<name> layout and scope forge matching to <forge>.
+          const realSource = realOrResolve(sourcePath);
+          const realProjectsRoot = realOrResolve(PROJECTS_ROOT);
+          const relProject = realSource.startsWith(`${realProjectsRoot}/`) ? realSource.slice(realProjectsRoot.length + 1) : "";
+          if (!PROJECT_ID_RE.test(relProject)) {
+            throw new Error(`[paseo-msb] Worker source '${sourcePath}' must match ${PROJECTS_ROOT}/<forge>/<owner>/<name>.`);
           }
-          // Scope forge matching to PROJECTS_ROOT/<forge> so /projects/public/* stays public.
-          const projectForgeDir = sourcePath.slice(PROJECTS_ROOT.length + 1).split("/")[0] ?? "";
+          if (!existsSync(resolve(realSource, ".git"))) {
+            throw new Error(`[paseo-msb] Worker profile requires a Git repository in ${realSource}.`);
+          }
+          const [projectForgeDir, expectedOwner, expectedName] = relProject.split("/");
           const allowedForges = projectForgeDir === "public"
             ? []
             : readForges().filter((f) => f.name === projectForgeDir);
-          parsedOrigin = parseRepoOrigin(await safeHostGit(sourcePath, ["remote", "get-url", "origin"]), allowedForges);
+          parsedOrigin = parseRepoOrigin(await safeHostGit(realSource, ["remote", "get-url", "origin"]), allowedForges);
+          if (parsedOrigin.repo && parsedOrigin.repo !== `${expectedOwner}/${expectedName}`) {
+            throw new Error(`[paseo-msb] Origin repo '${parsedOrigin.repo}' does not match project path '${expectedOwner}/${expectedName}'.`);
+          }
           if (requestedRef) {
             try {
-              sha = await safeHostGit(sourcePath, ["rev-parse", "--verify", "--end-of-options", `${requestedRef}^{commit}`]);
+              sha = await safeHostGit(realSource, ["rev-parse", "--verify", "--end-of-options", `${requestedRef}^{commit}`]);
             } catch {
               if (!requestedRef.startsWith("origin/") && !requestedRef.startsWith("refs/")) {
-                sha = await safeHostGit(sourcePath, ["rev-parse", "--verify", "--end-of-options", `refs/remotes/origin/${requestedRef}^{commit}`]).catch(() => "");
+                sha = await safeHostGit(realSource, ["rev-parse", "--verify", "--end-of-options", `refs/remotes/origin/${requestedRef}^{commit}`]).catch(() => "");
               }
               if (!sha) {
                 throw new Error(
-                  `[paseo-msb] Unknown base ref '${requestedRef}' in ${sourcePath}. Run Sync (devbox_sync_projects) first if it was pushed recently.`,
+                  `[paseo-msb] Unknown base ref '${requestedRef}' in ${realSource}. Run Sync (devbox_sync_projects) first if it was pushed recently.`,
                 );
               }
             }
@@ -675,8 +688,7 @@ export default function contribute(server: PluginServerContext) {
 
   disposers.push(
     server.addHook("workspace.archive.after", async ({ workspace }) => {
-      const meta = workspace.metadata?.["paseo-msb"] as { instance?: string } | undefined;
-      const instance = meta?.instance ?? (await resolveSandbox(workspace.cwd))?.instance;
+      const instance = (await resolveSandbox(workspace.cwd))?.instance;
       if (!instance) return;
       try {
         await runHelper(["destroy", instance], 25_000);

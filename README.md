@@ -84,7 +84,7 @@ Proxmox VE VM (Ubuntu, cpu_type = host → /dev/kvm)
 2. **The forge enforces merge control.** `main` is protected against direct push and merges stay human.
 3. **Standalone clone + microVM per workspace.** Every project workspace gets its own kernel,
    its own `dockerd`, its own ports, and its own standalone `.git` directory. Both `pi` (and its
-   `read`/`write`/`edit`/`bash` tools), interactive terminals, and setup/teardown commands run
+   `read`/`write`/`edit`/`bash` tools), interactive terminals, and `paseo.json` workspace scripts run
    inside the microVM via Paseo's `Launch wrap`.
 4. **Loopback-only Paseo & workspace SSH endpoints.** Only port `22/tcp` is exposed on the LAN:
    `paseo-server` listens exclusively on `127.0.0.1:6767` (reached via OpenSSH `Match User paseo`
@@ -170,7 +170,7 @@ cat ansible/output/ollama-signin-url.txt
      - **`Worker`** (default for `/home/paseo/projects/*`): standalone Git clone + Docker microVM, zero access to Paseo `6767` or Paseo MCP tokens. Bots can run multiple agents in parallel inside the same Worker microVM.
      - **`Bot`** (default for `/home/paseo/bot`, auto-registered in Paseo, UI-only): lean isolated microVM with Paseo `/mcp/agents` control, its own persistent `/workspace`, read-only `/projects/<forge>/<owner>/<name>` access to all imported repos, and `devbox_import_project` / `devbox_sync_projects` / `devbox_create_workspace` (built-in `create_workspace` is hidden via `agents.providers.pi.paseoTools.disabledTools`) — zero access to Git push keys, forge tokens, `PASEO_PASSWORD`, `paseo.db`, or other microVMs' SSH keys. Bots can never create `Bot` workspaces, host worktrees, subagents, or terminals inside a `Bot` microVM.
    - **Interactive vs autonomous Pi**: `rpiv-ask-user-question` is **enabled by default** for all human sessions (Chat Pi, Terminal Pi, and manual `pi` inside a terminal) and **always disabled** on bot-spawned agents (or when you toggle **`Ask questions`** off in the composer).
-   - Every Pi agent, terminal, and setup/teardown command transparently runs inside its workspace's microVM via `/usr/local/bin/devbox-wrap`.
+   - Every Pi agent, terminal, and workspace script transparently runs inside its workspace's microVM via `/usr/local/bin/devbox-wrap` (note: Paseo's worktree setup/teardown hooks do not run since microVMs replace host worktrees; keep `paseo.json` committed in your repo rather than editing it in Paseo's project settings screen).
    - Archiving the workspace in Paseo (`workspace.archive.after`) destroys the microVM, revokes its relay key (if any), and deletes its workspace directory.
 4. **Run autonomous bots 24/7 (100% isolated in microVMs):**
    - Create a permanent workspace per bot under `/home/paseo/bot` (or select **Bot** on any project).

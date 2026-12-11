@@ -19,6 +19,8 @@ UNSAFE_HOST_ENV = (
     "GIT_SEQUENCE_EDITOR", "GIT_UPLOAD_PACK", "GIT_RECEIVE_PACK", "GIT_INDEX_FILE",
     "GIT_OBJECT_DIRECTORY", "PAGER", "EDITOR", "VISUAL", "SSH_ASKPASS",
 )
+# Exact (key_lower, raw_val) pairs permitted on host git (Paseo always passes core.fsmonitor=false).
+SAFE_CONFIG_KV = {("core.fsmonitor", "false")}
 UNSAFE_CONFIG_EXACT = {
     "core.fsmonitor", "core.hookspath", "core.sshcommand", "core.editor", "core.pager",
     "core.askpass", "core.gitproxy", "core.alternaterefscommand", "http.proxy", "sequence.editor",
@@ -72,11 +74,17 @@ def check_boundary(raw: str, base: str | None = None) -> str:
 
 
 def is_unsafe_config_kv(kv: str) -> bool:
-    key = kv.split("=", 1)[0].strip().lower()
+    if "=" in kv:
+        raw_key, raw_val = kv.split("=", 1)
+        if (raw_key.lower(), raw_val) in SAFE_CONFIG_KV:
+            return False
+    else:
+        raw_key = kv
+    key = raw_key.strip().lower()
     return key in UNSAFE_CONFIG_EXACT or any(key.startswith(p) for p in UNSAFE_CONFIG_PREFIXES)
 
 
-def parse_global_git_opts(args: list[str]) -> tuple[list[str], list[str], bool, str]:
+def parse_global_git_opts(args: list[str]) -> tuple[list[str], list[str], bool, str, int]:
     # Scan only global options before the subcommand so subcommand flags (e.g. `git diff -C`) are ignored.
     paths, norm, i = [], list(args), 0
     cur_dir = abs_real(os.getcwd()) if os.path.exists(".") else "/"
@@ -140,7 +148,7 @@ def parse_global_git_opts(args: list[str]) -> tuple[list[str], list[str], bool, 
             resolved = check_boundary(candidate, cur_dir)
             if path_in(resolved, WORK_ROOT):
                 paths.append(resolved)
-    return paths, norm, has_unsafe_cfg, cur_dir
+    return paths, norm, has_unsafe_cfg, cur_dir, i
 
 
 def find_sandbox(target: str) -> dict | None:
@@ -156,7 +164,7 @@ def find_sandbox(target: str) -> dict | None:
 
 def main() -> None:
     args = sys.argv[1:]
-    opt_paths, norm_args, has_unsafe_cfg, cur_dir = parse_global_git_opts(args)
+    opt_paths, norm_args, has_unsafe_cfg, cur_dir, subcmd_idx = parse_global_git_opts(args)
     env_git_dir = os.environ.get("GIT_DIR")
     env_work_tree = os.environ.get("GIT_WORK_TREE")
     env_common_dir = os.environ.get("GIT_COMMON_DIR")
@@ -219,7 +227,12 @@ def main() -> None:
         "-c", "log.showSignature=false", "-c", "core.pager=cat",
         "-c", "protocol.ext.allow=never",
     ]
-    os.execv(REAL_GIT, [REAL_GIT] + safe_flags + args)
+    # Place safe_flags after caller global options (before the subcommand) so they always win.
+    if subcmd_idx < len(args) and args[subcmd_idx] != "--":
+        host_args = args[:subcmd_idx] + safe_flags + args[subcmd_idx:]
+    else:
+        host_args = safe_flags + args
+    os.execv(REAL_GIT, [REAL_GIT] + host_args)
 
 
 if __name__ == "__main__":

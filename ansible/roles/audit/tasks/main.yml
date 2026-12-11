@@ -580,12 +580,12 @@
     - paseo_server_enabled | default(false)
     - devbox_msb_enabled | default(false)
 
-- name: Assert the paseo-msb plugin is running
+- name: Assert the paseo-msb plugin is running and required
   ansible.builtin.assert:
     that:
       - audit_paseo_plugins.rc | default(1) == 0
-      - "((audit_paseo_plugins.stdout | default('[]', true) | from_json) if (audit_paseo_plugins.rc | default(1) == 0) else []) | selectattr('id', 'equalto', 'paseo-msb') | selectattr('status', 'equalto', 'running') | list | length == 1"
-    fail_msg: "paseo-msb plugin is not running: {{ audit_paseo_plugins.stdout | default(audit_paseo_plugins.stderr | default('')) | truncate(300) }}."
+      - "((audit_paseo_plugins.stdout | default('[]', true) | from_json) if (audit_paseo_plugins.rc | default(1) == 0) else []) | selectattr('id', 'equalto', 'paseo-msb') | selectattr('status', 'equalto', 'running') | selectattr('required', 'equalto', true) | list | length == 1"
+    fail_msg: "paseo-msb plugin is not running/required: {{ audit_paseo_plugins.stdout | default(audit_paseo_plugins.stderr | default('')) | truncate(300) }}."
   when:
     - paseo_server_enabled | default(false)
     - devbox_msb_enabled | default(false)

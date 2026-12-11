@@ -20,10 +20,14 @@
           PASEO_PASSWORD="$(awk '/^PASEO_PASSWORD=/{sub(/^PASEO_PASSWORD=/,""); print; exit}' "$env_file")"
           export PASEO_PASSWORD
         fi
-        sudo --preserve-env=PASEO_PASSWORD -u {{ paseo_server_user | quote }} \
-          env HOME={{ paseo_server_user_home | quote }} PASEO_HOME={{ (paseo_server_user_home ~ '/.paseo') | quote }} \
-          {{ paseo_server_bin | quote }} reload --json >/dev/null 2>&1 \
-          || systemctl restart {{ paseo_server_service_name | quote }}
+        (
+          sudo --preserve-env=PASEO_PASSWORD -u {{ paseo_server_user | quote }} \
+            env HOME={{ paseo_server_user_home | quote }} PASEO_HOME={{ (paseo_server_user_home ~ '/.paseo') | quote }} \
+            {{ paseo_server_bin | quote }} reload --json >/dev/null 2>&1 \
+          && sudo --preserve-env=PASEO_PASSWORD -u {{ paseo_server_user | quote }} \
+            env HOME={{ paseo_server_user_home | quote }} PASEO_HOME={{ (paseo_server_user_home ~ '/.paseo') | quote }} \
+            {{ paseo_server_bin | quote }} plugin require paseo-msb >/dev/null 2>&1
+        ) || systemctl restart {{ paseo_server_service_name | quote }}
       fi
     executable: /bin/bash
   when: paseo_server_enabled | default(false)

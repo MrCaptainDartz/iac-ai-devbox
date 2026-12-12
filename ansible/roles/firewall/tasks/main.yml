@@ -23,12 +23,34 @@
     default: deny
   notify: Reload UFW
 
-- name: Rate limit SSH on port 22
+# Drop excess SSH packets with xt_recent before UFW's allow rule; --rcheck does not refresh timestamps.
+- name: Configure SSH rate limit in UFW before.rules (IPv4 and IPv6)
+  ansible.builtin.blockinfile:
+    path: "{{ item.path }}"
+    marker: "# {mark} ANSIBLE MANAGED SSH RATE LIMIT"
+    insertbefore: "^COMMIT$"
+    block: |
+      -A {{ item.chain }} -p tcp --dport 22 -m conntrack --ctstate NEW -m recent --name ssh-limit --rcheck --seconds {{ firewall_ssh_limit_seconds }} --hitcount {{ firewall_ssh_limit_hitcount }} -j DROP
+      -A {{ item.chain }} -p tcp --dport 22 -m conntrack --ctstate NEW -m recent --name ssh-limit --set
+  loop:
+    - { path: /etc/ufw/before.rules, chain: ufw-before-input }
+    - { path: /etc/ufw/before6.rules, chain: ufw6-before-input }
+  notify: Reload UFW
+
+- name: Remove the UFW SSH limit rule
   community.general.ufw:
     rule: limit
     port: '22'
     proto: tcp
-    comment: 'SSH Rate Limited'
+    delete: true
+  notify: Reload UFW
+
+- name: Allow SSH on port 22 (rate-limited in before.rules/before6.rules)
+  community.general.ufw:
+    rule: allow
+    port: '22'
+    proto: tcp
+    comment: 'SSH (rate limited)'
   notify: Reload UFW
 
 - name: Enable UFW firewall with logging

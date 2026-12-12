@@ -1,5 +1,5 @@
 #!/bin/bash
-# Manages per-workspace standalone msb microVMs (stdout: JSON for create/resume; stderr: logs).
+# Manage per-workspace msb microVMs; create/resume emit JSON and logs go to stderr.
 set -euo pipefail
 
 MSB={{ devbox_msb_binary | quote }}
@@ -15,8 +15,9 @@ CPUS={{ devbox_workspace_cpus | default(4) }}
 BOT_CPUS={{ devbox_workspace_bot_cpus | default(2) }}
 MEMORY_MB={{ devbox_workspace_memory_mb }}
 BOT_MEMORY_MB={{ devbox_workspace_bot_memory_mb | default(2048) }}
-MAX_SANDBOXES={{ devbox_workspace_max_sandboxes | default(8) }}
+MAX_SANDBOXES={{ devbox_workspace_max_sandboxes | default(12) }}
 MAX_ARCHIVED={{ devbox_workspace_max_archived | default(8) }}
+LAN_ENABLED={{ '1' if (devbox_workspace_lan_enabled | default(true)) else '0' }}
 PASEO_PORT={{ paseo_server_port | default(6767) }}
 RELAY_HOST=127.0.0.1
 RELAY_PORT={{ git_broker_ssh_port | default(2222) }}
@@ -24,6 +25,7 @@ RELAY_KNOWN_HOSTS=/etc/devbox/relay_known_hosts
 RELAY_KEY_HELPER={{ devbox_relay_key_helper | quote }}
 HOST_ALIAS=host.microsandbox.internal
 TOKEN_DIR=/etc/devbox
+PI_MODELS_FILE=/etc/devbox/pi-models.json
 SHARED_GROUP={{ devbox_shared_group | quote }}
 ENDPOINT_KEY={{ devbox_orchestrator_endpoint_key | quote }}
 export MSB_LIBKRUNFW_PATH={{ devbox_msb_libkrunfw | quote }}
@@ -77,7 +79,7 @@ trap rollback EXIT
 
 usage() {
   cat >&2 <<'USAGE'
-usage: devbox-workspace create [--mode <worker|bot>] --forge <name|public|none> (--repo <owner/name> | --url <https-url>) [--branch <name>] [--sha <commit>] --instance <slug>
+usage: devbox-workspace create [--mode <worker|worker-lan|bot>] [--lan-allow <rule>]... --forge <name|public|none> (--repo <owner/name> | --url <https-url>) [--branch <name>] [--sha <commit>] --instance <slug>
        devbox-workspace archive|destroy|suspend|resume <instance>
        devbox-workspace import --forge <name> --repo <owner/name> | cleanup-import <slug>
        devbox-workspace ls [--json] | prune [--apply] | doctor | exec <instance> -- <cmd...>
@@ -95,6 +97,67 @@ bot_name_ok() { [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] && [ "$1" != "."
 instance_ok() { [[ "$1" =~ ^[a-z0-9][a-z0-9-]{0,31}$ ]]; }
 sha_ok() { [[ "$1" =~ ^[0-9a-f]{7,40}$ ]]; }
 url_ok() { [[ "$1" =~ ^https://[A-Za-z0-9._:/-]+$ ]]; }
+
+# Normalize, validate and deduplicate LAN rules, then print a JSON array.
+normalize_and_validate_lan_rules() {
+  python3 - "$@" <<'PY'
+import ipaddress, json, re, sys
+
+rfc1918 = (
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+)
+out, seen = [], set()
+for raw in sys.argv[1:]:
+    r = raw.strip().lower()
+    if r.endswith(":icmp"):
+        r = r[:-5] + ":icmpv4"
+    parts = r.split(":")
+    if not r or len(parts) not in (1, 2, 3):
+        sys.stderr.write(f"invalid --lan-allow rule '{raw}'\n")
+        sys.exit(2)
+    target = parts[0]
+    if target != "private":
+        try:
+            net = ipaddress.ip_network(target, strict=True)
+        except ValueError:
+            sys.stderr.write(f"invalid --lan-allow target '{raw}' (expected 'private' or canonical RFC1918 IPv4/CIDR)\n")
+            sys.exit(2)
+        if net.version != 4 or not any(net.subnet_of(n) for n in rfc1918):
+            sys.stderr.write(f"--lan-allow target '{raw}' is outside RFC1918 (10/8, 172.16/12, 192.168/16)\n")
+            sys.exit(2)
+    if len(parts) == 2:
+        if parts[1] not in ("icmpv4", "tcp", "udp"):
+            sys.stderr.write(f"invalid --lan-allow protocol in '{raw}' (expected icmp, icmpv4, tcp, or udp)\n")
+            sys.exit(2)
+    elif len(parts) == 3:
+        proto, ports = parts[1], parts[2]
+        if proto not in ("tcp", "udp"):
+            sys.stderr.write(f"invalid --lan-allow protocol in '{raw}' (ports require tcp or udp)\n")
+            sys.exit(2)
+        m = re.fullmatch(r"([1-9][0-9]{0,4})(?:-([1-9][0-9]{0,4}))?", ports)
+        if not m:
+            sys.stderr.write(f"invalid --lan-allow port spec in '{raw}'\n")
+            sys.exit(2)
+        p1 = int(m.group(1))
+        p2 = int(m.group(2)) if m.group(2) is not None else p1
+        if p1 < 1 or p2 > 65535 or p1 > p2:
+            sys.stderr.write(f"invalid --lan-allow port range in '{raw}' (must be 1..65535)\n")
+            sys.exit(2)
+    if r not in seen:
+        seen.add(r)
+        out.append(r)
+
+if not out:
+    sys.stderr.write("--mode worker-lan requires at least one --lan-allow rule\n")
+    sys.exit(2)
+if len(out) > 16:
+    sys.stderr.write("too many --lan-allow rules (max 16)\n")
+    sys.exit(2)
+print(json.dumps(out))
+PY
+}
 
 # Reject public URLs resolving to private/loopback/CGNAT IPs since devbox runs outside dev_egress.
 assert_public_url_safe() {
@@ -119,10 +182,16 @@ forge_exists() { forge_name_ok "$1" && { [ -r "$TOKEN_DIR/$1.token" ] || [ -n "$
 forge_detail() { awk -v want="$1" -v col="$2" '$1 == want { print $col; exit }' /etc/devbox/forges.detail 2>/dev/null; }
 find_instance() { instance_ok "$1" && find "$ROOT" -mindepth 3 -maxdepth 3 -type d -name "$1" ! -path "$IMPORTS_DIR/*" -print -quit 2>/dev/null || true; }
 meta_get() { jq -r "$1" "$2/meta.json"; }
+# Keep idle activity markers outside the guest-mounted sessions tree.
+ensure_activity_dir() {
+  install -d -g "$SHARED_GROUP" -m 3770 "$1/.devbox/activity"
+  rm -f "$1/.devbox/sessions/.paseo_active" 2>/dev/null || true
+}
 port_free() { [ -z "$(ss -H -ltn "sport = :$1" 2>/dev/null)" ]; }
 
 pick_port() {
   local p m in_use
+  [ "$SPAN" -gt 0 ] || die "SSH port range is empty (base=$BASE, span=$SPAN)" 4
   for ((p = BASE; p < BASE + SPAN; p++)); do
     port_free "$p" || continue
     in_use=0
@@ -159,10 +228,12 @@ json_connection() {
     --arg url "$(meta_get '.url // ""' "$dir")" --arg branch "$(meta_get .branch "$dir")" \
     --arg port "$(meta_get .port "$dir")" --arg root "$(meta_get .projectRoot "$dir")" \
     --arg sessions "$(meta_get .sessionsDir "$dir")" --arg key "$(meta_get .keyFile "$dir")" \
+    --argjson lan "$(jq -c '.lanAllow // []' "$dir/meta.json")" \
     '{instance: $instance, mode: $mode, forge: $forge, repo: $repo, url: $url, branch: $branch,
       projectRoot: $root, sessionsDir: $sessions,
       connection: {type: "ssh", host: {{ devbox_workspace_ssh_host | to_json }}, port: ($port | tonumber),
-                   username: "root", identityFile: $key, identitiesOnly: true}}'
+                   username: "root", identityFile: $key, identitiesOnly: true}}
+     + (if ($lan | length) > 0 then {lanAllow: $lan} else {} end)'
 }
 
 checkout_branch() {
@@ -185,9 +256,11 @@ checkout_branch() {
 
 cmd_create() {
   local mode="worker" forge="" repo="" url="" branch="" sha="" instance=""
+  local -a lan_allow=()
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --mode) mode="${2:-}"; shift 2 ;;
+      --lan-allow) lan_allow+=("${2:-}"); shift 2 ;;
       --forge) forge="${2:-}"; shift 2 ;;
       --repo) repo="${2:-}"; shift 2 ;;
       --url) url="${2:-}"; shift 2 ;;
@@ -197,10 +270,20 @@ cmd_create() {
       *) die "unknown or disallowed create option: $1" 2 ;;
     esac
   done
-  [[ "$mode" =~ ^(worker|bot)$ ]] || die "mode must be 'worker' or 'bot' (got '$mode')" 2
+  [[ "$mode" =~ ^(worker|worker-lan|bot)$ ]] || die "mode must be 'worker', 'worker-lan', or 'bot' (got '$mode')" 2
   [ -n "$instance" ] || usage
   instance_ok "$instance" || die "instance must match [a-z0-9][a-z0-9-]*" 2
   [ -z "$sha" ] || sha_ok "$sha" || die "sha must be 7 to 40 lowercase hex characters" 2
+
+  local lan_allow_json="[]"
+  if [ "$mode" = "worker-lan" ]; then
+    [ "$LAN_ENABLED" = "1" ] || die "worker-lan mode is disabled by host policy" 2
+    [ -n "${lan_allow[0]:-}" ] || die "--mode worker-lan requires at least one --lan-allow rule" 2
+    lan_allow_json="$(normalize_and_validate_lan_rules "${lan_allow[@]}")" || exit 2
+    mapfile -t lan_allow < <(printf '%s\n' "$lan_allow_json" | jq -r '.[]')
+  elif [ -n "${lan_allow[0]:-}" ]; then
+    die "--lan-allow is only valid with --mode worker-lan" 2
+  fi
 
   local owner="" name=""
   if [ "$mode" = "bot" ]; then
@@ -248,23 +331,26 @@ cmd_create() {
 
   local port; port="$(pick_port)"
   local sb="$dir/.devbox" sessions="$dir/.devbox/sessions" clone="$dir/repo"
+  ROLLBACK=1; MADE_DIR="$dir"; MADE_PARENTS="$ROOT/$owner/$name $ROOT/$owner"
   mkdir -p "$sessions" "$ROOT/$owner/$name"
   chgrp "$SHARED_GROUP" "$ROOT/$owner" "$ROOT/$owner/$name" "$dir" "$sb" "$sessions"
   chmod 0750 "$ROOT/$owner" "$ROOT/$owner/$name" "$dir" "$sb"
   chmod 3770 "$sessions"
+  ensure_activity_dir "$dir"
   jq -n --arg repo "$repo" --arg mode "$mode" --arg forge "$forge" --arg url "$url" \
         --arg branch "$branch" --arg instance "$instance" --arg port "$port" \
         --arg root "$clone" --arg sessions "$sessions" --arg key "$ENDPOINT_KEY" --arg dir "$dir" \
         --arg image "$IMAGE" --arg created "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg pid "$$" \
+        --argjson lan "$lan_allow_json" \
         '{repo: $repo, mode: $mode, forge: $forge, url: $url, branch: $branch, sha: "", instance: $instance,
           port: ($port | tonumber), projectRoot: $root, sessionsDir: $sessions, keyFile: $key, dir: $dir,
-          created: $created, image: $image, imageDigest: "pending", creating: true, creatorPid: ($pid | tonumber)}' \
+          created: $created, image: $image, imageDigest: "pending", creating: true, creatorPid: ($pid | tonumber)}
+         + (if ($lan | length) > 0 then {lanAllow: $lan} else {} end)' \
     > "$dir/meta.json.tmp" && mv -f "$dir/meta.json.tmp" "$dir/meta.json"
-  ROLLBACK=1; MADE_DIR="$dir"; MADE_PARENTS="$ROOT/$owner/$name $ROOT/$owner"
   exec 8>&-
 
   local -a msb_mounts=() secret_args=() docker_args=() dns_args=(--dns-nameserver 127.0.0.53)
-  local cpus="$CPUS" mem_mb="$MEMORY_MB"
+  local cpus="$CPUS" mem_mb="$MEMORY_MB" no_rebind=0
   local rules="allow@public:tcp:443,allow@host:tcp:{{ inference_gateway_port | default(4000) }},allow@dns"
 
   if [ "$mode" = "bot" ]; then
@@ -310,8 +396,8 @@ CONF
     local fhost; fhost="$(forge_detail "$forge" 2 || true)"
     [ -n "$fhost" ] || die "forge '$forge' has no host in /etc/devbox/forges.detail" 3
     rules="$rules,allow@host:tcp:$RELAY_PORT,allow@$fhost:tcp:443"
-    # Internal forge resolves to RFC1918; disable rebind protection only for internal forges.
-    dns_args+=(--no-dns-rebind-protection)
+    # Internal forge hostnames need private DNS answers for their RFC1918 addresses.
+    no_rebind=1
     if [ -r "$TOKEN_DIR/$forge.token" ]; then
       secret_args+=(--tls-intercept --secret "FORGE_TOKEN:passthrough=$HOST_ALIAS@$fhost" --secret-violation-action block-and-log)
     else
@@ -320,7 +406,23 @@ CONF
     docker_args=(--mount-owned "/var/lib/docker:kind=disk,size=${DOCKER_GB}G")
   fi
 
-  if [ "$mode" = "worker" ]; then
+  if [ "$mode" = "worker-lan" ]; then
+    local r suffix
+    for r in "${lan_allow[@]}"; do
+      if [[ "$r" == "private" || "$r" == private:* ]]; then
+        # Expand "private" strictly to RFC1918 CIDRs (never 169.254/16 or 100.64/10).
+        suffix="${r#private}"
+        rules="$rules,allow@10.0.0.0/8${suffix},allow@172.16.0.0/12${suffix},allow@192.168.0.0/16${suffix}"
+      else
+        rules="$rules,allow@$r"
+      fi
+    done
+    # Private DNS answers are accepted globally; the IP/CIDR/port rules above still enforce access.
+    no_rebind=1
+  fi
+  [ "$no_rebind" = 1 ] && dns_args+=(--no-dns-rebind-protection)
+
+  if [ "$mode" = "worker" ] || [ "$mode" = "worker-lan" ]; then
     # Write .git/config before chgrp/chmod so git's atomic rewrite keeps group readability.
     safe_git -C "$clone" config core.hooksPath /nonexistent-hooks
     safe_git -C "$clone" config user.name {{ devbox_git_user_name | quote }}
@@ -330,6 +432,8 @@ CONF
     chmod 2750 "$clone"
   fi
 
+  [ -r "$PI_MODELS_FILE" ] || die "missing Pi models catalog $PI_MODELS_FILE" 3
+  msb_mounts+=(--mount-file "$PI_MODELS_FILE:/root/.pi/agent/models.json:ro")
   local -a msb_cmd=(
     "$MSB" create "$IMAGE" --name "$instance"
     --mount-dir "$clone:$clone" --mount-dir "$sessions:$sessions"
@@ -342,7 +446,9 @@ CONF
 
   # Background dockerd warmup keeps create well under Paseo's 30 s hook timeout.
   local post_cmd='rmdir /workspace 2>/dev/null || true; ln -sfn "$1" /workspace'
-  [ "$mode" = "worker" ] && post_cmd="$post_cmd; nohup /usr/local/bin/devbox-warmup >/var/log/devbox-warmup.log 2>&1 </dev/null &"
+  if [ "$mode" = "worker" ] || [ "$mode" = "worker-lan" ]; then
+    post_cmd="$post_cmd; nohup /usr/local/bin/devbox-warmup >/var/log/devbox-warmup.log 2>&1 </dev/null &"
+  fi
   "$MSB" exec "$instance" -- sh -c "$post_cmd" _ "$clone" </dev/null >&2 || say "warning: post-boot setup failed in $instance"
 
   local image_digest
@@ -352,9 +458,11 @@ CONF
         --arg root "$clone" --arg sessions "$sessions" --arg key "$ENDPOINT_KEY" --arg dir "$dir" \
         --arg image "$IMAGE" --arg image_digest "${image_digest:-unknown}" \
         --arg created "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+        --argjson lan "$lan_allow_json" \
         '{repo: $repo, mode: $mode, forge: $forge, url: $url, branch: $branch, sha: $sha, instance: $instance,
           port: ($port | tonumber), projectRoot: $root, sessionsDir: $sessions, keyFile: $key, dir: $dir,
-          created: $created, image: $image, imageDigest: $image_digest}' \
+          created: $created, image: $image, imageDigest: $image_digest}
+         + (if ($lan | length) > 0 then {lanAllow: $lan} else {} end)' \
     > "$dir/meta.json.tmp" && mv -f "$dir/meta.json.tmp" "$dir/meta.json"
 
   systemctl --user start "devbox-workspace@$instance" >&2 || { journalctl --user -u "devbox-workspace@$instance" -n 20 >&2 || true; die "SSH endpoint failed to start" 3; }
@@ -443,7 +551,7 @@ assert_sandbox_quota() {
   done
   if [ "$active_count" -ge "$MAX_SANDBOXES" ]; then
     exec 8>&- 2>/dev/null || true
-    die "sandbox limit reached ($active_count/$MAX_SANDBOXES) — archive an unused workspace first" 4
+    die "sandbox limit reached ($active_count/$MAX_SANDBOXES non-archived) — archive an unused workspace first" 4
   fi
 }
 
@@ -468,7 +576,7 @@ _stop_and_revoke() {
   fi
 }
 
-# Caller must hold flock 8 on $LOCK_FILE. Explicit `|| return 3` keeps errors caught even inside `if !`.
+# Runs under the caller's flock; `|| return 3` preserves failures inside `if !`.
 _destroy_unlocked() {
   local instance="$1"
   local dir; dir="$(find_instance "$instance")"
@@ -559,6 +667,7 @@ cmd_resume() {
   local dir; dir="$(find_instance "$instance")"
   [ -n "$dir" ] || { exec 8>&-; die "unknown instance: $instance"; }
   assert_not_creating "$dir" "$instance"
+  ensure_activity_dir "$dir"
 
   local forge was_archived prev_archived_at repo pub
   forge="$(meta_get .forge "$dir")"
@@ -586,12 +695,14 @@ cmd_resume() {
   list_out="$("$MSB" list 2>/dev/null 8>&- || true)"
   [ "$(printf '%s\n' "$list_out" | awk -v n="$instance" '$1 == n { print $3 }')" = "running" ] \
     || die "microVM $instance is not running" 3
-  if [ "$(meta_get '.mode // "worker"' "$dir")" = "worker" ]; then
+  local rmode; rmode="$(meta_get '.mode // "worker"' "$dir")"
+  if [ "$rmode" = "worker" ] || [ "$rmode" = "worker-lan" ]; then
     run_msb_with_forge "$forge" "$MSB" exec "$instance" -- sh -c 'nohup /usr/local/bin/devbox-warmup >/var/log/devbox-warmup.log 2>&1 </dev/null &' </dev/null >&2 8>&- || true
   fi
   systemctl --user start "devbox-workspace@$instance" >&2 8>&- || die "SSH endpoint failed to start for $instance" 3
   sleep 1
   systemctl --user is-active --quiet "devbox-workspace@$instance" 8>&- || die "SSH endpoint failed to come up for $instance" 3
+  touch "$dir/.devbox/last_active" 2>/dev/null || true
   ROLLBACK=0
   RESTORE_INST=""
   exec 8>&-

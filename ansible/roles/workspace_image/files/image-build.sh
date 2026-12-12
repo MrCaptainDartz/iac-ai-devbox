@@ -15,7 +15,6 @@ LOCK_FILE="${STATE}/.build.lock"
 
 say() { printf 'image-build: %s\n' "$*" >&2; }
 
-# Serialize concurrent runs (e.g. ansible-playbook vs nightly timer).
 mkdir -p "$STATE"
 exec 9>"$LOCK_FILE"
 flock 9
@@ -27,8 +26,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# Hash all recipe inputs to detect changes.
-key="$(cd "$SRC" && sha256sum Dockerfile models.json settings.json devbox-warmup.sh verify-tools.sh virtiofs-xattr-shim.c | sha256sum | awk '{print $1}')"
+key="$(cd "$SRC" && sha256sum Dockerfile settings.json devbox-warmup.sh verify-tools.sh virtiofs-xattr-shim.c | sha256sum | awk '{print $1}')"
 
 image_loaded() {
   sudo -u "$SANDBOX_USER" -H env MSB_LIBKRUNFW_PATH="$MSB_LIBKRUNFW" \
@@ -64,7 +62,7 @@ buildah push "$TAG" "oci-archive:${TAR}" >/dev/null
 chmod 0644 "$TAR"
 
 say "loading into microsandbox"
-# Reclaim unused prior OCI layers BEFORE loading the new image (prune removes any image with 0 sandboxes).
+# Remove unused images before loading the new one.
 sudo -u "$SANDBOX_USER" -H env MSB_LIBKRUNFW_PATH="$MSB_LIBKRUNFW" "$MSB" image prune --yes >/dev/null 2>&1 || true
 sudo -u "$SANDBOX_USER" -H env MSB_LIBKRUNFW_PATH="$MSB_LIBKRUNFW" "$MSB" image load -i "$TAR" -t "$TAG" >&2
 # Read full output before parsing (msb aborts with SIGABRT on a closed stdout pipe).
@@ -73,7 +71,6 @@ digest="$(printf '%s\n' "$inspect_out" | awk '$1 == "Digest:" { d = $2 } END { p
 [ -n "$digest" ] || { say "loaded, but msb reports no digest"; exit 3; }
 
 mkdir -p "$STATE"
-# Record declared Dockerfile version ARGs and resolved tool versions in manifest.json.
 grep -E '^ARG [A-Z_]+_VERSION=' "$SRC/Dockerfile" | sed 's/^ARG //' > "${STATE}/versions.txt" || true
 printf '{}\n' > "${STATE}/resolved.json"
 resolved="$(buildah from "$TAG" 2>/dev/null || true)"

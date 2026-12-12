@@ -21,8 +21,10 @@ devbox_workspace_bot_cpus: 2
 devbox_workspace_memory_mb: 4096
 devbox_workspace_bot_memory_mb: 2048
 devbox_workspace_docker_disk_gb: 20
-devbox_workspace_max_sandboxes: 8
+devbox_workspace_max_sandboxes: 12
 devbox_workspace_max_archived: 8
+devbox_workspace_idle_stop_hours: 4
+devbox_workspace_lan_enabled: true
 devbox_git_user_name: "Devbox Agent"
 devbox_git_user_email: "devbox-agent@local"
 
@@ -30,10 +32,9 @@ devbox_git_user_email: "devbox-agent@local"
 devbox_workspace_ssh_host: "127.0.0.1"
 devbox_workspace_ssh_port_base: 2300
 devbox_workspace_ssh_port_span: 100
-devbox_workspace_ssh_ports: >-
-  {{ range(devbox_workspace_ssh_port_base | int,
-           (devbox_workspace_ssh_port_base | int) + (devbox_workspace_ssh_port_span | int))
-     | map('string') | list }}
+# Loopback-only HTTP preview ports forwarded into Workers for Paseo's built-in browser.
+devbox_workspace_preview_port_base: 2400
+devbox_workspace_preview_port_span: 100
 devbox_relay_key_helper: /usr/local/sbin/devbox-relay-key
 
 devbox_shared_group: "{{ sandbox_user_shared_group | default('devbox-paseo') }}"

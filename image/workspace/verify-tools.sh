@@ -33,6 +33,7 @@ check ast-grep   sg --version
 check docker     docker --version
 check fd         fd --version
 check jq         jq --version
+check ping       ping -V
 
 if [ "${1:-}" = "--json" ]; then
   for name in "${!results[@]}"; do

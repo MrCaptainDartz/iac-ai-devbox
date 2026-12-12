@@ -1,6 +1,5 @@
 {
   "defaultProvider": "devbox",
-  "defaultModel": "fast-cloud",
   "defaultThinkingLevel": "max",
   "enabledModels": ["devbox/*"],
   "enableInstallTelemetry": false,

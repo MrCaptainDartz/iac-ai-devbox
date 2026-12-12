@@ -1,0 +1,919 @@
+import { execFile, spawn, type ChildProcess } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
+import { createConnection } from "node:net";
+import { basename, dirname, resolve } from "node:path";
+import { promisify } from "node:util";
+import { defineAgentTool, type PluginLaunchWrap, type PluginServerContext } from "@getpaseo/plugin/server";
+import { z } from "zod";
+import { RUNTIME_CONFIG } from "./server/config";
+import {
+  listLanRequestsRpc,
+  normalizeLanRules,
+  resolveLanRequestRpc,
+  validateLanRules,
+  type LanApprovalRequest,
+} from "./shared/lan";
+import { listPreviewsRpc, startPreviewRpc, stopPreviewRpc, type PreviewEntry } from "./shared/previews";
+import {
+  deleteProjectRpc,
+  FORGE_RE,
+  HTTPS_URL_RE,
+  importProjectRpc,
+  listProjectsRpc,
+  PROJECT_ID_RE,
+  REPO_RE,
+  syncProjectsRpc,
+} from "./shared/projects";
+
+const execFileAsync = promisify(execFile);
+
+const {
+  sandboxUser: SANDBOX_USER,
+  helperBin: HELPER_BIN,
+  wrapBin: WRAP_BIN,
+  paseoBin: PASEO_BIN,
+  sshHost: SSH_HOST,
+  endpointKey: ENDPOINT_KEY,
+  lanEnabled: LAN_ENABLED,
+  previewPortBase: PREVIEW_PORT_BASE,
+  previewPortSpan: PREVIEW_PORT_SPAN,
+  models: MODEL_ALIASES,
+} = RUNTIME_CONFIG;
+const DEFAULT_MODEL = MODEL_ALIASES[0] ?? "fast-cloud";
+const OTHER_MODELS = MODEL_ALIASES.slice(1);
+const IMPORT_BIN = "/usr/local/bin/devbox-import";
+const PROJECTS_ROOT = resolve(RUNTIME_CONFIG.projectsRoot);
+const BOT_ROOT = resolve(RUNTIME_CONFIG.botRoot);
+const WORK_ROOT = resolve(RUNTIME_CONFIG.workRoot);
+const STATE_FILE = resolve(RUNTIME_CONFIG.stateFile);
+const FORGES_FILE = resolve(RUNTIME_CONFIG.forgesFile);
+const LAN_APPROVAL_TIMEOUT_MS = 30 * 60 * 1000;
+
+type SandboxMode = "worker" | "worker-lan" | "bot";
+interface DeclaredForge { name: string; host: string; port: number; }
+interface SandboxRecord {
+  instance: string;
+  mode: SandboxMode;
+  port: number;
+  projectRoot: string;
+  sessionsDir: string;
+  forge: string;
+  repo: string;
+  url?: string;
+  branch: string;
+  lanAllow?: string[];
+  state?: string;
+  archived?: boolean;
+  createdAt: string;
+}
+type StateMap = Record<string, SandboxRecord>;
+interface ProjectEntry { projectId?: string; id?: string; rootPath?: string; path?: string; cwd?: string; }
+interface WorkspaceEntry { id?: string; workspaceId?: string; workspaceDirectory?: string; directory?: string; cwd?: string; path?: string; }
+interface SyncResult { project: string; ok: boolean; sha?: string; error?: string; }
+interface PendingLanRequest extends LanApprovalRequest {
+  resolve: (decision: { approved: boolean; lanAllow?: string[]; reason?: string }) => void;
+}
+interface ActivePreview extends PreviewEntry { proc: ChildProcess; }
+
+const pendingLanRequests = new Map<string, PendingLanRequest>();
+const activePreviews = new Map<string, ActivePreview>();
+const reservedPreviewPorts = new Set<number>();
+
+const errMsg = (err: unknown): string => (err instanceof Error ? err.message : String(err));
+
+function unwrapList<T>(raw: unknown, key: "projects" | "workspaces"): T[] {
+  if (Array.isArray(raw)) return raw as T[];
+  const obj = raw as Record<string, unknown> | null;
+  const list = obj?.[key] ?? obj?.entries;
+  return Array.isArray(list) ? (list as T[]) : [];
+}
+
+function readJsonFile<T>(path: string, fallback: T): T {
+  try { return existsSync(path) ? (JSON.parse(readFileSync(path, "utf8")) as T) : fallback; }
+  catch { return fallback; }
+}
+
+const readState = (): StateMap => {
+  const s = readJsonFile<unknown>(STATE_FILE, {});
+  return s && typeof s === "object" && !Array.isArray(s) ? (s as StateMap) : {};
+};
+
+function writeState(state: StateMap): void {
+  mkdirSync(dirname(STATE_FILE), { recursive: true, mode: 0o700 });
+  const tmp = `${STATE_FILE}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+  writeFileSync(tmp, `${JSON.stringify(state, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
+  renameSync(tmp, STATE_FILE);
+}
+
+const readForges = (): DeclaredForge[] => {
+  const f = readJsonFile<unknown>(FORGES_FILE, []);
+  return Array.isArray(f) ? (f as DeclaredForge[]) : [];
+};
+
+const realOrResolve = (p: string): string => { try { return realpathSync(p); } catch { return resolve(p); } };
+const isInside = (child: string, parent: string): boolean => {
+  const c = realOrResolve(child), p = realOrResolve(parent);
+  return c === p || c.startsWith(`${p}/`);
+};
+
+function findSandboxForPath(targetPath: string | null | undefined): SandboxRecord | null {
+  if (!targetPath) return null;
+  const resolved = resolve(targetPath);
+  return Object.values(readState()).find((r) => isInside(resolved, r.projectRoot)) ?? null;
+}
+
+async function runHelper(args: string[], timeoutMs = 25_000): Promise<string> {
+  const { stdout } = await execFileAsync("sudo", ["-n", "-u", SANDBOX_USER, HELPER_BIN, ...args], {
+    timeout: timeoutMs,
+    maxBuffer: 4 * 1024 * 1024,
+  });
+  return stdout.trim();
+}
+
+// Only invoked on host-owned PROJECTS_ROOT mirrors (never guest-writable clones).
+async function safeHostGit(cwd: string, args: string[]): Promise<string> {
+  const { stdout } = await execFileAsync(
+    "/usr/bin/git",
+    [
+      "-C", cwd, "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
+      "-c", "core.sshCommand=/bin/false", "-c", "credential.helper=",
+      "-c", "gpg.program=/bin/false", "-c", "gpg.ssh.program=/bin/false", "-c", "log.showSignature=false",
+      ...args,
+    ],
+    { timeout: 10_000 },
+  );
+  return stdout.trim();
+}
+
+function extractOwnerRepo(pathPart: string): string | null {
+  const m = pathPart.replace(/^\/+/, "").replace(/\.git$/, "").match(REPO_RE);
+  if (!m) return null;
+  const [owner, name] = m[1].split("/");
+  return owner === "." || owner === ".." || name === "." || name === ".." ? null : m[1];
+}
+
+function parseRepoOrigin(originUrl: string, forges: DeclaredForge[]): { forge: string; repo?: string; url?: string; label: string } {
+  const trimmed = originUrl.trim();
+  if (/^(ssh|https):\/\//i.test(trimmed)) {
+    let parsed: URL;
+    try { parsed = new URL(trimmed); } catch { throw new Error(`Invalid origin URL '${trimmed}'.`); }
+    const hostname = parsed.hostname.toLowerCase();
+    const port = parsed.port ? Number(parsed.port) : null;
+    const ownerRepo = extractOwnerRepo(parsed.pathname);
+    for (const f of forges) {
+      if (hostname !== f.host.toLowerCase() || (parsed.protocol === "ssh:" && port !== null && f.port && port !== f.port)) continue;
+      if (!ownerRepo) throw new Error(`Cannot extract owner/name from forge URL '${trimmed}'.`);
+      return { forge: f.name, repo: ownerRepo, label: ownerRepo };
+    }
+    if (parsed.protocol === "https:") return { forge: "public", url: trimmed, label: ownerRepo ?? basename(parsed.pathname, ".git") };
+    throw new Error(`Unsupported SSH origin host '${hostname}'.`);
+  }
+  const scp = trimmed.match(/^(?:[A-Za-z0-9._-]+@)?([A-Za-z0-9.-]+):(.+)$/);
+  if (scp) {
+    const hostname = scp[1].toLowerCase(), ownerRepo = extractOwnerRepo(scp[2]);
+    const match = forges.find((f) => hostname === f.host.toLowerCase());
+    if (match && ownerRepo) return { forge: match.name, repo: ownerRepo, label: ownerRepo };
+  }
+  throw new Error(`Unsupported origin URL '${trimmed}': must match a declared forge or https:// URL.`);
+}
+
+const sanitizeBranch = (raw: string | undefined, fallback: string): string =>
+  (raw ?? "").trim().replace(/[^A-Za-z0-9._/-]+/g, "-").replace(/^[-./]+|[-./]+$/g, "") || fallback;
+
+function sanitizeSlug(raw: string | undefined, fallback: string): string {
+  const cleaned = (raw ?? "").trim().replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^[-.]+|[-.]+$/g, "");
+  return !cleaned || cleaned === "." || cleaned === ".." ? fallback : cleaned;
+}
+
+const makeInstanceSlug = (mode: SandboxMode): string =>
+  `${mode === "worker-lan" ? "wlan" : "w"}${Math.floor(Date.now() / 1000).toString(36)}${randomBytes(3).toString("hex")}`.slice(0, 24);
+
+const isWorkerMode = (mode: SandboxMode | undefined): boolean => mode === "worker" || mode === "worker-lan";
+
+function isTcpReachable(port: number, timeoutMs = 400): Promise<boolean> {
+  return new Promise((done) => {
+    const sock = createConnection({ host: SSH_HOST, port });
+    const finish = (ok: boolean) => { sock.removeAllListeners(); sock.destroy(); done(ok); };
+    sock.setTimeout(timeoutMs, () => finish(false));
+    sock.once("connect", () => finish(true));
+    sock.once("error", () => finish(false));
+  });
+}
+
+async function refreshSandboxState(): Promise<StateMap> {
+  const startedAt = Date.now();
+  try {
+    const list = JSON.parse(await runHelper(["ls", "--json"], 10_000)) as Array<
+      Partial<SandboxRecord> & { instance: string; port: number; projectRoot: string; forge: string; repo: string; branch: string; created?: string }
+    >;
+    const next: StateMap = {};
+    for (const item of list) {
+      if (!item.projectRoot) continue;
+      const resolvedMode: SandboxMode =
+        item.mode === "bot" || item.projectRoot.includes("/_bot/") ? "bot"
+          : item.mode === "worker-lan" || item.instance.startsWith("wlan") ? "worker-lan"
+            : "worker";
+      next[item.projectRoot] = {
+        instance: item.instance,
+        mode: resolvedMode,
+        port: item.port,
+        projectRoot: item.projectRoot,
+        sessionsDir: item.sessionsDir ?? `${dirname(item.projectRoot)}/.devbox/sessions`,
+        forge: item.forge,
+        repo: item.repo,
+        ...(item.url ? { url: item.url } : {}),
+        branch: item.branch,
+        ...(Array.isArray(item.lanAllow) && item.lanAllow.length > 0 ? { lanAllow: item.lanAllow } : {}),
+        ...(item.state ? { state: item.state } : {}),
+        ...(item.archived ? { archived: true } : {}),
+        createdAt: item.created ?? new Date().toISOString(),
+      };
+    }
+    // Preserve sandboxes created concurrently while `ls --json` was in flight.
+    for (const [key, existing] of Object.entries(readState())) {
+      if (!next[key] && Date.parse(existing.createdAt) >= startedAt - 2_000) next[key] = existing;
+    }
+    writeState(next);
+    return next;
+  } catch {
+    return readState();
+  }
+}
+
+async function resolveSandbox(cwd: string | null | undefined): Promise<SandboxRecord | null> {
+  if (!cwd) return null;
+  const cached = findSandboxForPath(cwd);
+  if (cached) return cached;
+  if (isInside(cwd, WORK_ROOT)) {
+    await refreshSandboxState();
+    return findSandboxForPath(cwd);
+  }
+  return null;
+}
+
+function requireSandboxOrThrow(record: SandboxRecord | null, cwd: string | null | undefined, action: string): SandboxRecord {
+  if (!record) throw new Error(`[paseo-msb] Refused ${action} for '${cwd ?? "(unknown)"}': host execution is disabled.`);
+  return record;
+}
+
+async function ensureSandboxRunning(record: SandboxRecord): Promise<SandboxRecord> {
+  // Check actual msb VM state as well as TCP: `msb ssh serve` stays listening when the VM is stopped.
+  const fresh = (await refreshSandboxState())[record.projectRoot] ?? record;
+  if (!fresh.archived && fresh.state === "running" && (await isTcpReachable(fresh.port))) return fresh;
+  const parsed = JSON.parse(await runHelper(["resume", fresh.instance], 25_000)) as { connection?: { port?: number }; port?: number };
+  const updated: SandboxRecord = { ...fresh, port: parsed.connection?.port ?? parsed.port ?? fresh.port, state: "running", archived: false };
+  const state = readState();
+  state[fresh.projectRoot] = updated;
+  writeState(state);
+  return updated;
+}
+
+const buildWrap = (kind: "agent" | "terminal" | "command", record: SandboxRecord, cwd: string, disableAskQuestions = false): PluginLaunchWrap => {
+  const wrapMode = record.mode === "bot" ? "bot" : "worker";
+  return [WRAP_BIN, kind, disableAskQuestions ? `${wrapMode}+noask` : wrapMode, record.instance, String(record.port), cwd, record.sessionsDir || "-"];
+};
+
+const sandboxMeta = (record: SandboxRecord) => ({
+  mode: record.mode,
+  instance: record.instance,
+  port: record.port,
+  sessionsDir: record.sessionsDir,
+  repo: record.repo,
+  branch: record.branch,
+  ...(record.lanAllow?.length ? { lanAllow: record.lanAllow } : {}),
+});
+
+const toPreviewEntry = ({ proc: _proc, ...entry }: ActivePreview): PreviewEntry => entry;
+
+function stopPreviewById(id: string): boolean {
+  const entry = activePreviews.get(id);
+  if (!entry) return false;
+  activePreviews.delete(id);
+  try { entry.proc.kill("SIGTERM"); } catch { /* ignore */ }
+  return true;
+}
+
+function stopPreviewsForInstance(instance: string): void {
+  for (const [id, entry] of activePreviews.entries()) {
+    if (entry.instance === instance) stopPreviewById(id);
+  }
+}
+
+function isLoopbackPortListening(port: number): boolean | null {
+  try {
+    const hex = port.toString(16).toUpperCase().padStart(4, "0");
+    const table = readFileSync("/proc/net/tcp", "utf8");
+    return new RegExp(`^\\s*\\d+:\\s+(?:0100007F|00000000):${hex}\\s+[0-9A-F]+:[0-9A-F]+\\s+0A\\b`, "m").test(table);
+  } catch {
+    return null;
+  }
+}
+
+async function pickFreePreviewPort(): Promise<number> {
+  if (PREVIEW_PORT_SPAN <= 0) {
+    throw new Error(`HTTP previews are disabled (base=${PREVIEW_PORT_BASE}, span=${PREVIEW_PORT_SPAN}).`);
+  }
+  const used = new Set([...activePreviews.values()].map((p) => p.hostPort));
+  for (let p = PREVIEW_PORT_BASE; p < PREVIEW_PORT_BASE + PREVIEW_PORT_SPAN; p++) {
+    if (used.has(p) || reservedPreviewPorts.has(p)) continue;
+    const listening = isLoopbackPortListening(p);
+    if (listening === false || (listening === null && !(await isTcpReachable(p, 120)))) {
+      reservedPreviewPorts.add(p);
+      return p;
+    }
+  }
+  throw new Error(`No free preview port in ${PREVIEW_PORT_BASE}-${PREVIEW_PORT_BASE + PREVIEW_PORT_SPAN - 1}.`);
+}
+
+async function findWorkspaceDir(paseo: { workspaces: { list: () => Promise<unknown> } }, workspaceId: string): Promise<string | null> {
+  try {
+    const match = unwrapList<WorkspaceEntry>(await paseo.workspaces.list(), "workspaces")
+      .find((w) => (w.id ?? w.workspaceId) === workspaceId);
+    const dir = match?.workspaceDirectory ?? match?.directory ?? match?.cwd ?? match?.path;
+    return dir ? resolve(dir) : null;
+  } catch {
+    return null;
+  }
+}
+
+async function startPreview(
+  workspaceId: string,
+  guestPort: number,
+  paseo: { workspaces: { list: () => Promise<unknown> } },
+): Promise<PreviewEntry> {
+  for (const existing of activePreviews.values()) {
+    if (existing.workspaceId === workspaceId && existing.guestPort === guestPort && existing.proc.exitCode === null) {
+      return toPreviewEntry(existing);
+    }
+  }
+  const sandbox = await resolveSandbox(await findWorkspaceDir(paseo, workspaceId));
+  if (!sandbox) throw new Error("Workspace is not backed by an active microVM sandbox.");
+  if (!isWorkerMode(sandbox.mode)) throw new Error("HTTP previews are only supported on Worker workspaces.");
+
+  const live = await ensureSandboxRunning(sandbox);
+  const hostPort = await pickFreePreviewPort();
+  let id = "";
+  try {
+    const proc = spawn(
+      "/usr/bin/ssh",
+      [
+        "-N", "-T", "-F", "/dev/null", "-i", ENDPOINT_KEY,
+        "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes", "-o", "ExitOnForwardFailure=yes",
+        "-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=3",
+        "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
+        "-L", `127.0.0.1:${hostPort}:127.0.0.1:${guestPort}`, "-p", String(live.port), `root@${SSH_HOST}`,
+      ],
+      { stdio: ["ignore", "ignore", "pipe"] },
+    );
+
+    let stderr = "";
+    proc.stderr?.on("data", (chunk: Buffer) => { if (stderr.length < 2048) stderr += chunk.toString("utf8"); });
+
+    id = `prv-${randomBytes(6).toString("hex")}`;
+    const entry: ActivePreview = {
+      id, workspaceId, instance: live.instance, guestPort, hostPort,
+      url: `http://127.0.0.1:${hostPort}`, createdAt: new Date().toISOString(), proc,
+    };
+    activePreviews.set(id, entry);
+    proc.once("exit", () => { if (activePreviews.get(id) === entry) activePreviews.delete(id); });
+
+    const deadline = Date.now() + 4_000;
+    while (Date.now() < deadline) {
+      if (proc.exitCode !== null) {
+        activePreviews.delete(id);
+        throw new Error(`SSH port forward exited early: ${stderr.trim() || `code ${proc.exitCode}`}`);
+      }
+      const listening = isLoopbackPortListening(hostPort);
+      if (listening === true || (listening === null && (await isTcpReachable(hostPort, 150)))) return toPreviewEntry(entry);
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    stopPreviewById(id);
+    throw new Error(`Timed out waiting for preview tunnel on 127.0.0.1:${hostPort}.`);
+  } finally {
+    reservedPreviewPorts.delete(hostPort);
+  }
+}
+
+async function listProjectsSafe(paseo: { projects: { list: () => Promise<unknown> } }): Promise<ProjectEntry[]> {
+  try { return unwrapList<ProjectEntry>(await paseo.projects.list(), "projects"); }
+  catch { return []; }
+}
+
+async function ensureProjectId(
+  paseo: { projects: { list: () => Promise<unknown> } },
+  sourcePath: string,
+  existingProjectId?: string,
+): Promise<string | undefined> {
+  if (existingProjectId) return existingProjectId;
+  const target = resolve(sourcePath);
+  const match = (await listProjectsSafe(paseo)).find((p) => {
+    const c = p.rootPath ?? p.path ?? p.cwd;
+    return c ? resolve(c) === target : false;
+  });
+  if (match) return match.projectId ?? match.id;
+  try {
+    const { stdout } = await execFileAsync(PASEO_BIN, ["project", "create", target, "--json"], { timeout: 10_000 });
+    const parsed = JSON.parse(stdout) as ProjectEntry;
+    return parsed.projectId ?? parsed.id;
+  } catch {
+    return undefined;
+  }
+}
+
+function listSubdirs(dir: string): string[] {
+  try { return readdirSync(dir, { withFileTypes: true }).filter((d) => d.isDirectory() && !d.name.startsWith(".")).map((d) => d.name).sort(); }
+  catch { return []; }
+}
+
+async function listImportedProjects() {
+  const projects: Array<{ id: string; forge: string; repo: string; path: string; branch: string; sha: string }> = [];
+  for (const forge of listSubdirs(PROJECTS_ROOT)) {
+    for (const owner of listSubdirs(resolve(PROJECTS_ROOT, forge))) {
+      for (const name of listSubdirs(resolve(PROJECTS_ROOT, forge, owner))) {
+        const path = resolve(PROJECTS_ROOT, forge, owner, name);
+        if (!existsSync(resolve(path, ".git"))) continue;
+        const [branch, sha] = await Promise.all([
+          safeHostGit(path, ["rev-parse", "--abbrev-ref", "HEAD"]).catch(() => ""),
+          safeHostGit(path, ["rev-parse", "--short", "HEAD"]).catch(() => ""),
+        ]);
+        projects.push({ id: `${forge}/${owner}/${name}`, forge, repo: `${owner}/${name}`, path, branch, sha });
+      }
+    }
+  }
+  return projects;
+}
+
+async function resolveImportedProject(project: string): Promise<{ sourcePath: string } | { error: string }> {
+  const sourcePath = resolve(PROJECTS_ROOT, project);
+  if (isInside(sourcePath, PROJECTS_ROOT) && existsSync(resolve(sourcePath, ".git"))) return { sourcePath };
+  const available = (await listImportedProjects()).map((p) => p.id);
+  return {
+    error: `Imported project '${project}' not found under ${PROJECTS_ROOT}. Available projects: ${available.length ? available.join(", ") : "(none — call devbox_import_project first)"}.`,
+  };
+}
+
+async function runImport(
+  input: { forge?: string; repo?: string; url?: string },
+  paseo: { projects: { list: () => Promise<unknown> } },
+): Promise<{ path: string; projectId: string | null }> {
+  const args = input.url
+    ? ["--url", input.url, ...(input.repo ? ["--repo", input.repo] : [])]
+    : input.forge && input.repo ? ["--forge", input.forge, "--repo", input.repo] : null;
+  if (!args) throw new Error("Provide { url } or { forge, repo }.");
+  const { stdout } = await execFileAsync(IMPORT_BIN, args, { timeout: 60_000, maxBuffer: 2 * 1024 * 1024 });
+  const destPath = stdout.trim().split("\n").pop()?.trim() ?? "";
+  return { path: destPath, projectId: (destPath ? await ensureProjectId(paseo, destPath) : undefined) ?? null };
+}
+
+async function runSync(project?: string): Promise<SyncResult[]> {
+  try {
+    const { stdout } = await execFileAsync(IMPORT_BIN, ["--sync", ...(project ? [project] : []), "--json"], { timeout: 180_000, maxBuffer: 4 * 1024 * 1024 });
+    return JSON.parse(stdout || "[]") as SyncResult[];
+  } catch (err) {
+    const stdout = (err as { stdout?: string } | null)?.stdout?.trim() ?? "";
+    if (stdout.startsWith("[")) return JSON.parse(stdout) as SyncResult[];
+    throw err;
+  }
+}
+
+async function findPaseoProjectIdByPath(targetPath: string): Promise<string | null> {
+  const target = resolve(targetPath);
+  try {
+    const { stdout } = await execFileAsync(PASEO_BIN, ["project", "ls", "--json"], { timeout: 10_000 });
+    const match = unwrapList<ProjectEntry>(JSON.parse(stdout || "[]"), "projects").find((p) => {
+      const c = p.path ?? p.rootPath ?? p.cwd;
+      return c ? resolve(c) === target : false;
+    });
+    return match?.projectId ?? match?.id ?? null;
+  } catch {
+    return null;
+  }
+}
+
+async function runDeleteProject(project: string): Promise<{ deleted: string; projectId: string | null }> {
+  const target = resolve(PROJECTS_ROOT, project);
+  if (!isInside(target, PROJECTS_ROOT)) throw new Error(`Invalid project path: ${project}`);
+  // Destroy all project sandboxes first so failures keep the project and mirror intact for retry.
+  const [forge, owner, name] = project.split("/");
+  const repo = `${owner}/${name}`;
+  const liveList = JSON.parse(await runHelper(["ls", "--json"], 10_000)) as Array<{ instance: string; forge: string; repo: string }>;
+  const destroyErrors: string[] = [];
+  let destroyed = 0;
+  for (const rec of liveList) {
+    if (rec.forge !== forge || rec.repo !== repo) continue;
+    stopPreviewsForInstance(rec.instance);
+    await runHelper(["destroy", rec.instance], 25_000)
+      .then(() => { destroyed += 1; })
+      .catch((err) => destroyErrors.push(`${rec.instance}: ${errMsg(err)}`));
+  }
+  if (destroyed > 0) await refreshSandboxState();
+  if (destroyErrors.length > 0) throw new Error(`Failed to destroy sandbox(es) before removing project: ${destroyErrors.join("; ")}`);
+  const projectId = await findPaseoProjectIdByPath(target);
+  if (projectId) await execFileAsync(PASEO_BIN, ["project", "delete", projectId, "--json"], { timeout: 45_000 });
+  await execFileAsync(IMPORT_BIN, ["--delete", project], { timeout: 30_000 });
+  return { deleted: project, projectId };
+}
+
+async function createWorkerWorkspace(
+  paseo: { workspaces: { create: (opts: Parameters<PluginServerContext["paseo"]["workspaces"]["create"]>[0]) => ReturnType<PluginServerContext["paseo"]["workspaces"]["create"]> } },
+  sourcePath: string,
+  input: { branch?: string; baseBranch?: string; title?: string },
+  mode: "worker" | "worker-lan",
+  extraMeta: Record<string, unknown> = {},
+) {
+  const ws = await paseo.workspaces.create({
+    source: {
+      kind: "worktree",
+      cwd: sourcePath,
+      ...(input.branch ? { branchName: input.branch } : {}),
+      ...(input.baseBranch ? { baseBranch: input.baseBranch } : {}),
+    },
+    ...(input.title ? { title: input.title } : {}),
+    metadata: { "paseo-msb.profile": mode, ...extraMeta },
+  });
+  const meta = (ws.metadata?.["paseo-msb"] as { instance?: string; branch?: string; repo?: string; lanAllow?: string[] } | undefined) ?? {};
+  return {
+    workspaceId: ws.id,
+    projectId: ws.projectId,
+    directory: ws.directory,
+    title: ws.name,
+    mode,
+    instance: meta.instance ?? null,
+    branch: meta.branch ?? input.branch ?? null,
+    repo: meta.repo ?? null,
+    ...(meta.lanAllow ? { lanAllow: meta.lanAllow } : {}),
+  };
+}
+
+const importProjectTool = defineAgentTool({
+  name: "devbox_import_project",
+  title: "Import Devbox Project",
+  description: `Import a declared forge repo (forge + repo) or public HTTPS repo (url) into ${PROJECTS_ROOT}/<forge>/<owner>/<name> and register it in Paseo.`,
+  input: z.object({
+    forge: z.string().regex(FORGE_RE).optional(),
+    repo: z.string().regex(REPO_RE).optional(),
+    url: z.string().regex(HTTPS_URL_RE).optional(),
+  }),
+  async execute(input, { paseo }) {
+    try {
+      const { path, projectId } = await runImport(input, paseo);
+      return { text: `Imported project at ${path}${projectId ? ` (projectId=${projectId})` : ""}.`, structuredContent: { path, projectId } };
+    } catch (err) {
+      return { isError: true, text: `devbox-import failed: ${errMsg(err)}` };
+    }
+  },
+});
+
+const syncProjectsTool = defineAgentTool({
+  name: "devbox_sync_projects",
+  title: "Sync Devbox Projects",
+  description: "Refresh read-only /projects mirrors from their forge (pass { project: 'forge/owner/name' } for one repo, or {} for all).",
+  input: z.object({ project: z.string().regex(PROJECT_ID_RE).optional() }),
+  async execute(input) {
+    try {
+      const results = await runSync(input.project);
+      const text = results.length
+        ? results.map((r) => (r.ok ? `${r.project}: ok (${r.sha ?? ""})` : `${r.project}: ERROR ${r.error ?? "failed"}`)).join("\n")
+        : "No imported projects found.";
+      return { isError: results.some((r) => !r.ok), text, structuredContent: { results } };
+    } catch (err) {
+      return { isError: true, text: `devbox-sync failed: ${errMsg(err)}` };
+    }
+  },
+});
+
+const createWorkspaceTool = defineAgentTool({
+  name: "devbox_create_workspace",
+  title: "Create Devbox MicroVM Workspace",
+  description:
+    "Create an isolated Worker microVM workspace without LAN access (standalone git clone + Docker, no Paseo control) for an imported project ('forge/owner/name'). For tasks requiring RFC1918 LAN access, use devbox_create_lan_workspace instead.",
+  input: z.object({
+    project: z.string().regex(PROJECT_ID_RE).describe("Imported project id matching /projects/<forge>/<owner>/<name> (e.g. 'forgejo/Owner/repo')."),
+    branch: z.string().trim().min(1).max(120).optional().describe("New Git branch name for this workspace."),
+    baseBranch: z.string().trim().min(1).max(120).optional().describe("Base branch, tag, or commit ref from the mirrored repo."),
+    title: z.string().trim().min(1).max(120).optional().describe("Optional workspace title in Paseo."),
+  }),
+  async execute(input, { paseo }) {
+    try {
+      const resolved = await resolveImportedProject(input.project);
+      if ("error" in resolved) return { isError: true, text: resolved.error };
+      const result = await createWorkerWorkspace(paseo, resolved.sourcePath, input, "worker");
+      return {
+        text: `Created isolated worker microVM workspace ${result.workspaceId} (branch=${result.branch ?? "auto"}, directory=${result.directory ?? "?"}). Launch an agent inside it with create_agent({ workspaceId: "${result.workspaceId}", provider: "pi/devbox/${DEFAULT_MODEL}", initialPrompt: "..." }).`,
+        structuredContent: result,
+      };
+    } catch (err) {
+      return { isError: true, text: `devbox_create_workspace failed: ${errMsg(err)}` };
+    }
+  },
+});
+
+const createLanWorkspaceTool = defineAgentTool({
+  name: "devbox_create_lan_workspace",
+  title: "Create LAN MicroVM Workspace",
+  description:
+    "Create an isolated Worker microVM workspace with controlled RFC1918 LAN egress. Call this directly whenever a task needs LAN access (do not ask in chat first; the UI prompts the operator to confirm or adjust the rules). Supports 'private' or RFC1918 IP/CIDR with optional ':icmp' / ':icmpv4' / ':tcp' / ':udp' or ':(tcp|udp):<port[-port]>'.",
+  input: z.object({
+    project: z.string().regex(PROJECT_ID_RE).describe("Imported project id matching /projects/<forge>/<owner>/<name>."),
+    lanAllow: z
+      .array(z.string().trim().min(1)).min(1).max(16)
+      .describe("Narrowest RFC1918 allow rules needed: 'private' or IP/CIDR, optionally with ':icmp' / ':icmpv4' / ':tcp' / ':udp' or ':(tcp|udp):<port[-port]>' (e.g. ['10.20.53.3:icmp', '10.20.53.0/24:tcp:22'])."),
+    reason: z.string().trim().min(3).max(400).describe("Short explanation of why LAN access is needed (displayed to the operator)."),
+    branch: z.string().trim().min(1).max(120).optional().describe("New Git branch name for this workspace."),
+    baseBranch: z.string().trim().min(1).max(120).optional().describe("Base branch, tag, or commit ref from the mirrored repo."),
+    title: z.string().trim().min(1).max(120).optional().describe("Optional workspace title in Paseo."),
+  }),
+  async execute(input, { agent, paseo, notifications, signal }) {
+    if (!LAN_ENABLED) return { isError: true, text: "LAN workspaces are disabled by host policy (devbox_workspace_lan_enabled: false)." };
+    const resolved = await resolveImportedProject(input.project);
+    if ("error" in resolved) return { isError: true, text: resolved.error };
+    const proposedRules = normalizeLanRules(input.lanAllow);
+    const ruleErr = validateLanRules(proposedRules);
+    if (ruleErr) return { isError: true, text: `Invalid lanAllow: ${ruleErr}` };
+
+    const reqId = `lan-${randomBytes(6).toString("hex")}`;
+    const decision = await new Promise<{ approved: boolean; lanAllow?: string[]; reason?: string }>((resolveDecision) => {
+      let settled = false;
+      const finish = (res: { approved: boolean; lanAllow?: string[]; reason?: string }) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        signal.removeEventListener("abort", onAbort);
+        pendingLanRequests.delete(reqId);
+        resolveDecision(res);
+      };
+      const onAbort = () => finish({ approved: false, reason: "Request cancelled." });
+      const timer = setTimeout(() => finish({ approved: false, reason: "Approval timed out after 30 minutes." }), LAN_APPROVAL_TIMEOUT_MS);
+
+      pendingLanRequests.set(reqId, {
+        id: reqId, agentId: agent.id, project: input.project, branch: input.branch,
+        baseBranch: input.baseBranch, title: input.title, reason: input.reason,
+        proposedLanAllow: proposedRules, createdAt: new Date().toISOString(), resolve: finish,
+      });
+
+      if (signal.aborted) { onAbort(); return; }
+      signal.addEventListener("abort", onAbort, { once: true });
+      void notifications.send({
+        title: "LAN workspace approval needed",
+        body: `${input.project}: ${input.reason}`,
+        key: reqId,
+        open: { type: "agent", agentId: agent.id },
+      }).catch(() => {});
+    });
+
+    if (!decision.approved || !decision.lanAllow?.length) {
+      const reason = decision.reason ?? "denied by operator";
+      return { isError: true, text: `LAN workspace request rejected: ${reason}.`, structuredContent: { approved: false, reason } };
+    }
+
+    try {
+      const result = await createWorkerWorkspace(paseo, resolved.sourcePath, input, "worker-lan", {
+        "paseo-msb.lanAllow": decision.lanAllow,
+      });
+      const effectiveLan = result.lanAllow ?? decision.lanAllow;
+      return {
+        text: `Approved and created worker-lan microVM workspace ${result.workspaceId} (branch=${result.branch ?? "auto"}, lanAllow=${effectiveLan.join(", ")}, directory=${result.directory ?? "?"}). Launch an agent inside it with create_agent({ workspaceId: "${result.workspaceId}", provider: "pi/devbox/${DEFAULT_MODEL}", initialPrompt: "..." }).`,
+        structuredContent: { ...result, lanAllow: effectiveLan },
+      };
+    } catch (err) {
+      return { isError: true, text: `devbox_create_lan_workspace failed: ${errMsg(err)}` };
+    }
+  },
+});
+
+export default function contribute(server: PluginServerContext) {
+  void refreshSandboxState();
+
+  const disposers: Array<() => void> = [
+    server.handle(listProjectsRpc, async () => ({ forges: readForges().map((f) => f.name), projects: await listImportedProjects() })),
+    server.handle(importProjectRpc, async (input, { paseo }) => runImport(input, paseo)),
+    server.handle(syncProjectsRpc, async (input) => ({ results: await runSync(input.project) })),
+    server.handle(deleteProjectRpc, async (input) => runDeleteProject(input.project)),
+    server.handle(listLanRequestsRpc, async (input) => ({
+      requests: [...pendingLanRequests.values()]
+        .filter((req) => !input.agentId || req.agentId === input.agentId)
+        .map(({ resolve: _drop, ...pub }) => pub),
+    })),
+    server.handle(resolveLanRequestRpc, async (input) => {
+      if (!LAN_ENABLED) throw new Error("LAN workspaces are disabled by host policy.");
+      const req = pendingLanRequests.get(input.id);
+      if (!req) throw new Error("LAN workspace request is no longer pending.");
+      if (!input.approved) {
+        req.resolve({ approved: false, reason: "Denied by operator." });
+        return { ok: true };
+      }
+      const finalRules = normalizeLanRules(input.lanAllow?.length ? input.lanAllow : req.proposedLanAllow);
+      const err = validateLanRules(finalRules);
+      if (err) throw new Error(err);
+      req.resolve({ approved: true, lanAllow: finalRules });
+      return { ok: true, lanAllow: finalRules };
+    }),
+    server.handle(listPreviewsRpc, async (input) => ({
+      previews: [...activePreviews.values()]
+        .filter((p) => p.proc.exitCode === null && (!input.workspaceId || p.workspaceId === input.workspaceId))
+        .map(toPreviewEntry),
+    })),
+    server.handle(startPreviewRpc, async (input, { paseo }) => ({ preview: await startPreview(input.workspaceId, input.guestPort, paseo) })),
+    server.handle(stopPreviewRpc, async (input) => ({ stopped: stopPreviewById(input.id) })),
+
+    server.addHook("workspace.create.before", async ({ request }, { paseo }) => {
+      let sourcePath: string | null = null;
+      let projectId: string | undefined;
+      let requestedBranch: string | undefined;
+      let requestedRef: string | undefined;
+
+      if (request.source.kind === "directory") {
+        sourcePath = resolve(request.source.path);
+        projectId = request.source.projectId;
+        const existing = await resolveSandbox(sourcePath);
+        if (existing) return { ...request, metadata: { ...(request.metadata ?? {}), "paseo-msb": sandboxMeta(existing) } };
+      } else if (request.source.kind === "worktree") {
+        projectId = request.source.projectId;
+        requestedBranch = request.source.branchName ?? request.source.worktreeSlug;
+        requestedRef = request.source.refName ?? request.source.baseBranch;
+        if (request.source.cwd) {
+          sourcePath = resolve(request.source.cwd);
+        } else if (projectId) {
+          const match = (await listProjectsSafe(paseo)).find((p) => (p.projectId ?? p.id) === projectId);
+          const matchPath = match?.rootPath ?? match?.path ?? match?.cwd;
+          sourcePath = matchPath ? resolve(matchPath) : null;
+        }
+      } else {
+        throw new Error("[paseo-msb] Refused unsupported workspace source kind: host workspaces are disabled.");
+      }
+      if (!sourcePath) throw new Error("[paseo-msb] Refused workspace creation: missing source project path.");
+
+      const parentSandbox = await resolveSandbox(sourcePath);
+      const rawProfile = request.metadata?.["paseo-msb.profile"];
+      const effectiveMode: SandboxMode =
+        rawProfile === "bot" || rawProfile === "worker" || rawProfile === "worker-lan" ? rawProfile
+          : isInside(sourcePath, BOT_ROOT) || parentSandbox?.mode === "bot" ? "bot"
+            : isInside(sourcePath, PROJECTS_ROOT) || isWorkerMode(parentSandbox?.mode) ? "worker"
+              : (() => { throw new Error(`[paseo-msb] Refused workspace creation for '${sourcePath}': must be under ${PROJECTS_ROOT} or ${BOT_ROOT}.`); })();
+
+      if (isWorkerMode(effectiveMode) && !isInside(sourcePath, PROJECTS_ROOT) && !isWorkerMode(parentSandbox?.mode)) {
+        throw new Error(`[paseo-msb] Refused Worker microVM for '${sourcePath}': must be under ${PROJECTS_ROOT}.`);
+      }
+      if (effectiveMode === "bot" && !isInside(sourcePath, BOT_ROOT) && !isInside(sourcePath, PROJECTS_ROOT) && !parentSandbox) {
+        throw new Error(`[paseo-msb] Refused Bot microVM for '${sourcePath}': must be under ${BOT_ROOT} or ${PROJECTS_ROOT}.`);
+      }
+
+      let lanAllow: string[] = [];
+      if (effectiveMode === "worker-lan") {
+        if (!LAN_ENABLED) throw new Error("[paseo-msb] LAN workspaces are disabled by host policy.");
+        const rawRules = request.metadata?.["paseo-msb.lanAllow"];
+        if (!Array.isArray(rawRules) || !rawRules.every((r) => typeof r === "string") || rawRules.length === 0) {
+          throw new Error("[paseo-msb] Worker (LAN) requires explicit 'paseo-msb.lanAllow' rules.");
+        }
+        lanAllow = normalizeLanRules(rawRules as string[]);
+        const lanErr = validateLanRules(lanAllow);
+        if (lanErr) throw new Error(`[paseo-msb] Invalid LAN allow rules: ${lanErr}`);
+      }
+
+      if (!parentSandbox) projectId = await ensureProjectId(paseo, sourcePath, projectId);
+      const instance = makeInstanceSlug(effectiveMode);
+
+      let helperArgs: string[];
+      let recordForge: string, recordRepo: string, recordBranch: string, recordUrl = "";
+
+      if (effectiveMode === "bot") {
+        recordForge = "none";
+        recordRepo = `_bot/${sanitizeSlug(basename(sourcePath), "bot")}`;
+        recordBranch = sanitizeBranch(requestedBranch ?? request.title, `bot-${instance}`);
+        helperArgs = ["create", "--mode", "bot", "--repo", recordRepo, "--branch", recordBranch, "--instance", instance];
+      } else {
+        let parsedOrigin: { forge: string; repo?: string; url?: string; label: string };
+        let sha = "";
+
+        if (isWorkerMode(parentSandbox?.mode) && parentSandbox) {
+          if (parentSandbox.forge === "public") {
+            if (!parentSandbox.url) throw new Error(`[paseo-msb] Missing recorded URL for public sandbox '${parentSandbox.instance}'.`);
+            parsedOrigin = { forge: "public", url: parentSandbox.url, label: parentSandbox.repo };
+          } else {
+            parsedOrigin = { forge: parentSandbox.forge, repo: parentSandbox.repo, label: parentSandbox.repo };
+          }
+        } else {
+          const realSource = realOrResolve(sourcePath), realProjectsRoot = realOrResolve(PROJECTS_ROOT);
+          const relProject = realSource.startsWith(`${realProjectsRoot}/`) ? realSource.slice(realProjectsRoot.length + 1) : "";
+          if (!PROJECT_ID_RE.test(relProject)) throw new Error(`[paseo-msb] Worker source '${sourcePath}' must match ${PROJECTS_ROOT}/<forge>/<owner>/<name>.`);
+          if (!existsSync(resolve(realSource, ".git"))) throw new Error(`[paseo-msb] Worker profile requires a Git repository in ${realSource}.`);
+          const [projectForgeDir, expectedOwner, expectedName] = relProject.split("/");
+          const allowedForges = projectForgeDir === "public" ? [] : readForges().filter((f) => f.name === projectForgeDir);
+          parsedOrigin = parseRepoOrigin(await safeHostGit(realSource, ["remote", "get-url", "origin"]), allowedForges);
+          if (parsedOrigin.repo && parsedOrigin.repo !== `${expectedOwner}/${expectedName}`) {
+            throw new Error(`[paseo-msb] Origin repo '${parsedOrigin.repo}' does not match project path '${expectedOwner}/${expectedName}'.`);
+          }
+          if (requestedRef) {
+            try {
+              sha = await safeHostGit(realSource, ["rev-parse", "--verify", "--end-of-options", `${requestedRef}^{commit}`]);
+            } catch {
+              if (!requestedRef.startsWith("origin/") && !requestedRef.startsWith("refs/")) {
+                sha = await safeHostGit(realSource, ["rev-parse", "--verify", "--end-of-options", `refs/remotes/origin/${requestedRef}^{commit}`]).catch(() => "");
+              }
+              if (!sha) throw new Error(`[paseo-msb] Unknown base ref '${requestedRef}' in ${realSource}. Run Sync (devbox_sync_projects) first if it was pushed recently.`);
+            }
+          }
+        }
+
+        recordForge = parsedOrigin.forge;
+        recordRepo = parsedOrigin.label;
+        recordUrl = parsedOrigin.url ?? "";
+        recordBranch = sanitizeBranch(requestedBranch ?? request.title, `task-${instance}`);
+        helperArgs = [
+          "create", "--mode", effectiveMode, "--forge", parsedOrigin.forge, "--branch", recordBranch, "--instance", instance,
+          ...(effectiveMode === "worker-lan" ? lanAllow.flatMap((r) => ["--lan-allow", r]) : []),
+          ...(parsedOrigin.repo ? ["--repo", parsedOrigin.repo] : parsedOrigin.url ? ["--url", parsedOrigin.url] : []),
+          ...(sha && /^[0-9a-f]{7,40}$/.test(sha) ? ["--sha", sha] : []),
+        ];
+      }
+
+      const created = JSON.parse(await runHelper(helperArgs, 28_000)) as {
+        instance: string; mode?: SandboxMode; url?: string; lanAllow?: string[]; projectRoot: string; sessionsDir?: string; connection: { port: number };
+      };
+      const record: SandboxRecord = {
+        instance: created.instance ?? instance,
+        mode: created.mode ?? effectiveMode,
+        port: created.connection.port,
+        projectRoot: resolve(created.projectRoot),
+        sessionsDir: created.sessionsDir ?? `${dirname(resolve(created.projectRoot))}/.devbox/sessions`,
+        forge: recordForge,
+        repo: recordRepo,
+        ...((created.url || recordUrl) ? { url: created.url || recordUrl } : {}),
+        branch: recordBranch,
+        ...(created.lanAllow?.length ? { lanAllow: created.lanAllow } : lanAllow.length ? { lanAllow } : {}),
+        createdAt: new Date().toISOString(),
+      };
+
+      const state = readState();
+      state[record.projectRoot] = record;
+      writeState(state);
+
+      const resolvedTitle = request.title ?? (requestedBranch ? recordBranch : undefined);
+      return {
+        ...request,
+        source: { kind: "directory" as const, path: record.projectRoot, ...(projectId ? { projectId } : {}) },
+        ...(resolvedTitle ? { title: resolvedTitle } : {}),
+        metadata: { ...(request.metadata ?? {}), "paseo-msb": sandboxMeta(record) },
+      };
+    }),
+
+    server.addHook("worktree.create.before", async () => {
+      throw new Error("[paseo-msb] Host Git worktrees are disabled. Bots must use devbox_create_workspace({ project: 'forge/owner/name', branch, title }) to create an isolated microVM workspace.");
+    }),
+
+    server.addHook("agent.open.before", async ({ request }) => {
+      const live = await ensureSandboxRunning(requireSandboxOrThrow(await resolveSandbox(request.cwd), request.cwd, "agent.open"));
+      const isChildAgent = Boolean(request.labels["paseo.parent-server-id"] || request.labels["paseo.parent-agent-id"]);
+      if (live.mode === "bot" && isChildAgent) {
+        throw new Error("[paseo-msb] Bots cannot spawn agents inside a Bot microVM (Bot workspaces are UI-only). Call devbox_create_workspace first, then create_agent with that workspaceId.");
+      }
+      const disableAskQuestions = isChildAgent || request.metadata?.["paseo-msb.askQuestions"] === false;
+      const wrap = buildWrap("agent", live, request.cwd, disableAskQuestions);
+      if (live.mode !== "bot") return { ...request, wrap };
+      const otherModelsHint = OTHER_MODELS.length ? ` (other models: ${OTHER_MODELS.map((m) => `pi/devbox/${m}`).join(", ")})` : "";
+      return {
+        ...request,
+        wrap,
+        tools: [...(request.tools ?? []), importProjectTool, syncProjectsTool, createWorkspaceTool, ...(LAN_ENABLED ? [createLanWorkspaceTool] : [])],
+        appendSystemPrompt: [
+          ...(request.appendSystemPrompt ?? []),
+          [
+            "Isolated bot microVM: imported repositories are mounted read-only at /projects/<forge>/<owner>/<name>; keep persistent notes/AGENTS.md in /workspace.",
+            `Use devbox_sync_projects to refresh /projects mirrors and devbox_import_project to add repos into ${PROJECTS_ROOT}/<forge>/<owner>/<name>.`,
+            LAN_ENABLED
+              ? `To delegate work, create a Worker microVM with devbox_create_workspace (no LAN) or devbox_create_lan_workspace (narrowest RFC1918 rules; call directly without asking in text first), then launch an agent in that new Worker workspace with create_agent({ workspaceId, provider: 'pi/devbox/${DEFAULT_MODEL}', initialPrompt })${otherModelsHint}. Never pass your own Bot workspaceId to create_agent.`
+              : `To delegate work, create a Worker microVM with devbox_create_workspace, then launch an agent in that new Worker workspace with create_agent({ workspaceId, provider: 'pi/devbox/${DEFAULT_MODEL}', initialPrompt })${otherModelsHint}. Never pass your own Bot workspaceId to create_agent.`,
+          ].join(" "),
+        ],
+      };
+    }),
+
+    server.addHook("terminal.create.before", async ({ request }) => {
+      const live = await ensureSandboxRunning(requireSandboxOrThrow(await resolveSandbox(request.cwd), request.cwd, "terminal.create.before"));
+      if (live.mode === "bot" && request.source === "agent") throw new Error("[paseo-msb] Bots cannot open terminals inside a Bot microVM.");
+      return { ...request, wrap: buildWrap("terminal", live, request.cwd, request.source === "agent") };
+    }),
+
+    server.addHook("command.run.before", async ({ request }) => {
+      const live = await ensureSandboxRunning(requireSandboxOrThrow(await resolveSandbox(request.cwd), request.cwd, "command.run.before"));
+      return { ...request, wrap: buildWrap("command", live, request.cwd) };
+    }),
+
+    server.addHook("workspace.archive.after", async ({ workspace }) => {
+      const instance = (await resolveSandbox(workspace.cwd))?.instance;
+      if (!instance) return;
+      stopPreviewsForInstance(instance);
+      try { await runHelper(["archive", instance], 25_000); }
+      catch (err) { console.error(`[paseo-msb] failed to archive sandbox ${instance}:`, err); }
+      await refreshSandboxState();
+    }),
+  ];
+
+  return () => {
+    for (const id of [...activePreviews.keys()]) stopPreviewById(id);
+    for (const req of [...pendingLanRequests.values()]) req.resolve({ approved: false, reason: "Plugin reloaded." });
+    reservedPreviewPorts.clear();
+    for (const dispose of disposers) dispose();
+  };
+}

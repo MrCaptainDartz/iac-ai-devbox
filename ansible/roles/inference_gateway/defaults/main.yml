@@ -5,9 +5,11 @@ inference_gateway_service_name: inference-gateway
 inference_gateway_user: infer-gateway
 inference_gateway_home: "/var/lib/{{ inference_gateway_user }}"
 inference_gateway_port: 4000
-# Default api_base for every alias, and the port dev_egress closes to the agent zone.
+# Default api_base for every alias; dev_egress controls access to its port.
 inference_gateway_upstream_url: "http://127.0.0.1:11434"
 inference_gateway_models: []
+inference_gateway_default_rpm: 120
+inference_gateway_default_tpm: 2000000
 inference_gateway_debug_logging: false
 # Opt-in prompt audit trail: one JSON line per call on the journal, messages included.
 inference_gateway_log_prompts: false

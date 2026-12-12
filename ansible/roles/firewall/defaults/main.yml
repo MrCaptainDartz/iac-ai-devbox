@@ -1,0 +1,4 @@
+---
+# Override UFW's 6/30s limit; xt_recent tracks at most 20 packets per IP by default.
+firewall_ssh_limit_seconds: 30
+firewall_ssh_limit_hitcount: 20

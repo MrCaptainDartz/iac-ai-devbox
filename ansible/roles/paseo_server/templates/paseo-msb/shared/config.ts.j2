@@ -1,0 +1,2 @@
+export const WORK_ROOT = {{ devbox_workspace_root | default('/home/' ~ sandbox_user_name ~ '/work') | to_json }};
+export const LAN_ENABLED = {{ (devbox_workspace_lan_enabled | default(true)) | bool | to_json }};

@@ -1,0 +1,833 @@
+import {
+  type PluginChatFooterItemProps,
+  type PluginClientContext,
+  type PluginNewWorkspaceItemProps,
+  type PluginScreenProps,
+  type PluginSidebarItemProps,
+  type PluginWorkspacePanelProps,
+  type PluginWorkspaceRowBadgeItemProps,
+  useAgent,
+  useComposer,
+  useNewWorkspace,
+  useRpc,
+  useWorkspace,
+} from "@getpaseo/plugin/client";
+import {
+  copyText,
+  Icon,
+  Modal,
+  ScrollView,
+  Select,
+  SidebarRow,
+  TextInput,
+  Toggle,
+  useToast,
+  WorkspaceRowBadge,
+} from "@getpaseo/plugin/client/ui";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { Pressable, Text, View } from "react-native";
+import { LAN_ENABLED, WORK_ROOT } from "./shared/config";
+import { listLanRequestsRpc, parseLanRules, resolveLanRequestRpc, validateLanRules, type LanApprovalRequest } from "./shared/lan";
+import { listPreviewsRpc, startPreviewRpc, stopPreviewRpc } from "./shared/previews";
+import { deleteProjectRpc, importProjectRpc, listProjectsRpc, syncProjectsRpc } from "./shared/projects";
+
+type Colors = PluginScreenProps["theme"]["colors"];
+type SandboxProfile = "worker" | "worker-lan" | "bot";
+
+const NORMALIZED_WORK_ROOT = WORK_ROOT.replace(/\/+$/, "");
+const BOT_PREFIX = `${NORMALIZED_WORK_ROOT}/_bot/`;
+const WORK_PREFIX = `${NORMALIZED_WORK_ROOT}/`;
+const COMMON_PREVIEW_PORTS = [3000, 5173, 8000, 8080] as const;
+
+const PROFILE_OPTIONS: readonly { value: SandboxProfile; label: string; description: string }[] = [
+  { value: "worker", label: "Worker", description: "Git + Docker microVM, no Paseo control or LAN access" },
+  ...(LAN_ENABLED ? [{ value: "worker-lan" as const, label: "Worker (LAN)", description: "Worker microVM with controlled RFC1918 LAN access" }] : []),
+  { value: "bot", label: "Bot", description: "MicroVM with Paseo MCP control & /projects:ro, no git keys" },
+];
+
+const errMsg = (err: unknown): string => (err instanceof Error ? err.message : String(err));
+
+const textInputStyle = (c: Colors, fontSize = 13) => ({
+  backgroundColor: c.surface2,
+  color: c.foreground,
+  borderColor: c.border,
+  borderWidth: 1,
+  borderRadius: 10,
+  paddingHorizontal: 12,
+  paddingVertical: fontSize > 13 ? 10 : 9,
+  fontSize,
+});
+
+const cardStyle = (c: Colors, borderColor?: string) => ({
+  backgroundColor: c.surface1,
+  borderColor: borderColor ?? c.border,
+  borderWidth: 1,
+  borderRadius: 10,
+  padding: 12,
+});
+
+function PillButton({
+  c,
+  label,
+  icon,
+  variant = "secondary",
+  size = "sm",
+  disabled,
+  flex,
+  accessibilityLabel,
+  onPress,
+}: {
+  c: Colors;
+  label?: string;
+  icon?: string;
+  variant?: "primary" | "secondary" | "danger" | "dangerText" | "outline" | "surface";
+  size?: "xs" | "sm" | "md";
+  disabled?: boolean;
+  flex?: boolean;
+  accessibilityLabel?: string;
+  onPress: () => void;
+}) {
+  const bg = variant === "primary" ? c.accent : variant === "danger" ? c.statusDanger : variant === "outline" ? "transparent" : variant === "surface" ? c.surface1 : c.surface2;
+  const fg = variant === "primary" || variant === "danger" ? c.accentForeground : variant === "dangerText" ? c.statusDanger : c.foreground;
+  const iconColor = variant === "outline" || variant === "surface" ? c.foregroundMuted : fg;
+  const hasBorder = variant === "outline" || variant === "surface";
+  const padX = !label ? 7 : size === "xs" ? 10 : size === "sm" ? 14 : 16;
+  const padY = !label ? 7 : size === "xs" ? 5 : size === "sm" ? 7 : 10;
+  const fontSize = size === "xs" ? 12 : size === "sm" ? 13 : 14;
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={accessibilityLabel ?? label}
+      disabled={disabled}
+      onPress={onPress}
+      style={({ pressed }) => ({
+        ...(flex ? { flex: 1, justifyContent: "center" as const } : {}),
+        flexDirection: "row",
+        alignItems: "center",
+        gap: 6,
+        backgroundColor: pressed && hasBorder ? c.surface2 : bg,
+        ...(hasBorder ? { borderColor: c.border, borderWidth: 1 } : {}),
+        borderRadius: 999,
+        paddingHorizontal: padX,
+        paddingVertical: padY,
+        opacity: disabled ? 0.45 : pressed && !hasBorder ? 0.85 : 1,
+      })}
+    >
+      {icon ? <Icon name={icon} size={size === "xs" ? 12 : 14} color={iconColor} /> : null}
+      {label ? (
+        <Text style={{ color: fg, fontSize, fontWeight: variant === "primary" || variant === "danger" ? "600" : "500" }} numberOfLines={1}>
+          {label}
+        </Text>
+      ) : null}
+    </Pressable>
+  );
+}
+
+function SandboxProfileField() {
+  const nw = useNewWorkspace();
+  const explicit = nw.metadata["paseo-msb.profile"];
+  const defaultProfile: SandboxProfile = nw.project?.name === "bot" ? "bot" : "worker";
+  const value: SandboxProfile =
+    explicit === "bot" || explicit === "worker" || (LAN_ENABLED && explicit === "worker-lan") ? explicit : defaultProfile;
+
+  return (
+    <Select
+      title="Sandbox profile"
+      icon="Shield"
+      value={value}
+      options={PROFILE_OPTIONS}
+      onValueChange={({ value: next }) => {
+        if (next === "worker-lan") {
+          const existing = nw.metadata["paseo-msb.lanAllow"];
+          const lanAllow = Array.isArray(existing) && existing.length > 0 ? existing : ["private"];
+          void nw.setMetadata({ "paseo-msb.profile": next, "paseo-msb.lanAllow": lanAllow });
+        } else {
+          void nw.setMetadata({ "paseo-msb.profile": next, "paseo-msb.lanAllow": null });
+        }
+      }}
+    />
+  );
+}
+
+function LanScopeField({ theme }: PluginNewWorkspaceItemProps) {
+  const c = theme.colors;
+  const nw = useNewWorkspace();
+  const [open, setOpen] = useState(false);
+  const [draft, setDraft] = useState("private");
+  const [err, setErr] = useState<string | null>(null);
+
+  if (!LAN_ENABLED || nw.metadata["paseo-msb.profile"] !== "worker-lan") return null;
+
+  const rawRules = nw.metadata["paseo-msb.lanAllow"];
+  const currentRules =
+    Array.isArray(rawRules) && rawRules.every((r) => typeof r === "string") && rawRules.length > 0
+      ? (rawRules as string[])
+      : ["private"];
+  const summary = currentRules.length === 1 ? currentRules[0] : `${currentRules[0]} +${currentRules.length - 1}`;
+
+  const apply = () => {
+    const parsed = parseLanRules(draft);
+    const problem = validateLanRules(parsed);
+    if (problem) { setErr(problem); return; }
+    void nw.setMetadata({ "paseo-msb.lanAllow": parsed });
+    setErr(null);
+    setOpen(false);
+  };
+
+  return (
+    <>
+      <PillButton
+        c={c}
+        icon="Network"
+        label={`LAN: ${summary}`}
+        variant="surface"
+        size="xs"
+        onPress={() => { setDraft(currentRules.join(", ")); setErr(null); setOpen(true); }}
+      />
+
+      <Modal title="LAN egress scope" open={open} onOpenChange={setOpen}>
+        <Modal.Content>
+          <View style={{ gap: 14 }}>
+            <Text style={{ color: c.foregroundMuted, fontSize: 13 }}>
+              Allowed RFC1918 targets (comma-separated). Use <Text style={{ color: c.foreground, fontWeight: "600" }}>private</Text> for the full LAN, or narrow rules such as <Text style={{ color: c.foreground }}>10.20.53.0/24:tcp:22</Text> or <Text style={{ color: c.foreground }}>10.20.53.3:icmp</Text>.
+            </Text>
+            <TextInput
+              value={draft}
+              onChangeText={(v) => { setDraft(v); if (err) setErr(null); }}
+              placeholder="private, 10.20.53.0/24:tcp:22, 10.20.53.3:icmp"
+              placeholderTextColor={c.foregroundMuted}
+              autoCapitalize="none"
+              autoCorrect={false}
+              style={textInputStyle(c)}
+            />
+            {err ? <Text style={{ color: c.statusDanger, fontSize: 12 }}>{err}</Text> : null}
+            <View style={{ flexDirection: "row", gap: 10 }}>
+              <PillButton c={c} label="All LAN (private)" variant="secondary" size="md" flex onPress={() => { setDraft("private"); setErr(null); }} />
+              <PillButton c={c} label="Apply" variant="primary" size="md" flex onPress={apply} />
+            </View>
+          </View>
+        </Modal.Content>
+      </Modal>
+    </>
+  );
+}
+
+function AskQuestionsToggle() {
+  const composer = useComposer();
+  // Pi loads `--extension` only at process launch; hide on already-running agents.
+  if (composer.context === "agent") return null;
+  const enabled = composer.agent.metadata["paseo-msb.askQuestions"] !== false;
+  return (
+    <Toggle
+      title="Ask questions"
+      icon="HelpCircle"
+      value={enabled}
+      onValueChange={({ value }) => composer.setMetadata({ "paseo-msb.askQuestions": value ? null : false })}
+    />
+  );
+}
+
+function SandboxProfileBadge({ workspaceId }: PluginWorkspaceRowBadgeItemProps) {
+  const directory = useWorkspace(workspaceId, (workspace) => workspace.directory);
+  if (!directory) return null;
+  if (directory.startsWith(BOT_PREFIX)) return <WorkspaceRowBadge icon="Bot" label="BOT" tone="info" accessibilityLabel="Bot microVM" />;
+  if (directory.startsWith(WORK_PREFIX)) {
+    const slug = directory.slice(WORK_PREFIX.length).split("/")[2] ?? "";
+    return slug.startsWith("wlan")
+      ? <WorkspaceRowBadge icon="Network" label="LAN" tone="warning" accessibilityLabel="Worker microVM with LAN access" />
+      : <WorkspaceRowBadge icon="Shield" label="WORKER" tone="muted" accessibilityLabel="Worker microVM" />;
+  }
+  return <WorkspaceRowBadge icon="AlertTriangle" label="HOST" tone="danger" accessibilityLabel="Unisolated host workspace (blocked)" />;
+}
+
+function LanApprovalFooter({ agentId, host, theme }: PluginChatFooterItemProps) {
+  const c = theme.colors;
+  const toast = useToast();
+  const queryClient = useQueryClient();
+  const listRequests = useRpc(listLanRequestsRpc);
+  const resolveRequest = useRpc(resolveLanRequestRpc);
+  const isBotAgent = Boolean(useAgent(agentId, (a) => a?.cwd?.startsWith(BOT_PREFIX) ?? false));
+  const [drafts, setDrafts] = useState<Record<string, string>>({});
+  const [errors, setErrors] = useState<Record<string, string>>({});
+
+  const query = useQuery({
+    queryKey: ["devbox-lan-requests", host.id, agentId],
+    queryFn: () => listRequests({ agentId }),
+    enabled: LAN_ENABLED && isBotAgent,
+    refetchInterval: 2_000,
+  });
+
+  const decideMut = useMutation({
+    mutationFn: (payload: { id: string; approved: boolean; lanAllow?: string[] }) => resolveRequest(payload),
+    onSuccess: (res, vars) => {
+      setErrors(({ [vars.id]: _drop, ...rest }) => rest);
+      toast.show(
+        vars.approved ? `LAN rules approved (${(res.lanAllow ?? []).join(", ")})` : "Denied LAN workspace request",
+        { variant: vars.approved ? "success" : "info" },
+      );
+      void queryClient.invalidateQueries({ queryKey: ["devbox-lan-requests", host.id, agentId] });
+    },
+    onError: (err, vars) => setErrors((prev) => ({ ...prev, [vars.id]: errMsg(err) })),
+  });
+
+  const requests = query.data?.requests ?? [];
+  if (!LAN_ENABLED || requests.length === 0) return null;
+
+  const handleApprove = (req: LanApprovalRequest) => {
+    const parsed = parseLanRules(drafts[req.id] ?? req.proposedLanAllow.join(", "));
+    const problem = validateLanRules(parsed);
+    if (problem) { setErrors((prev) => ({ ...prev, [req.id]: problem })); return; }
+    decideMut.mutate({ id: req.id, approved: true, lanAllow: parsed });
+  };
+
+  return (
+    <View style={{ gap: 8, paddingHorizontal: 12, paddingBottom: 8 }}>
+      {requests.map((req) => {
+        const value = drafts[req.id] ?? req.proposedLanAllow.join(", ");
+        const err = errors[req.id];
+        return (
+          <View key={req.id} style={{ ...cardStyle(c, c.statusWarning ?? c.accent), borderRadius: 12, gap: 10 }}>
+            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flex: 1 }}>
+                <Icon name="Network" size={15} color={c.statusWarning ?? c.accent} />
+                <Text style={{ color: c.foreground, fontSize: 13, fontWeight: "600" }}>LAN workspace approval</Text>
+              </View>
+              <Text style={{ color: c.foregroundMuted, fontSize: 12 }} numberOfLines={1}>
+                {req.project}{req.branch ? ` · ${req.branch}` : ""}
+              </Text>
+            </View>
+            <Text style={{ color: c.foreground, fontSize: 13 }}>{req.reason}</Text>
+            <View style={{ gap: 4 }}>
+              <Text style={{ color: c.foregroundMuted, fontSize: 11, fontWeight: "500" }}>
+                Allowed LAN rules (editable before approval)
+              </Text>
+              <TextInput
+                value={value}
+                onChangeText={(text) => {
+                  setDrafts((prev) => ({ ...prev, [req.id]: text }));
+                  if (err) setErrors(({ [req.id]: _drop, ...rest }) => rest);
+                }}
+                placeholder="private, 10.20.53.0/24:tcp:22, 10.20.53.3:icmp"
+                placeholderTextColor={c.foregroundMuted}
+                autoCapitalize="none"
+                autoCorrect={false}
+                style={textInputStyle(c)}
+              />
+              {err ? <Text style={{ color: c.statusDanger, fontSize: 12 }}>{err}</Text> : null}
+            </View>
+            <View style={{ flexDirection: "row", gap: 8, justifyContent: "flex-end" }}>
+              <PillButton c={c} label="Deny" variant="secondary" size="xs" disabled={decideMut.isPending} onPress={() => decideMut.mutate({ id: req.id, approved: false })} />
+              <PillButton c={c} label="Approve & create" variant="primary" size="xs" disabled={decideMut.isPending} onPress={() => handleApprove(req)} />
+            </View>
+          </View>
+        );
+      })}
+    </View>
+  );
+}
+
+function PreviewPanel({ workspaceId, host, theme, navigation }: PluginWorkspacePanelProps) {
+  const c = theme.colors;
+  const toast = useToast();
+  const queryClient = useQueryClient();
+  const directory = useWorkspace(workspaceId, (w) => w.directory);
+  const listPreviews = useRpc(listPreviewsRpc);
+  const startPreview = useRpc(startPreviewRpc);
+  const stopPreview = useRpc(stopPreviewRpc);
+  const [portInput, setPortInput] = useState("3000");
+
+  const isBot = Boolean(directory?.startsWith(BOT_PREFIX));
+  const queryKey = ["devbox-previews", host.id, workspaceId];
+
+  const query = useQuery({ queryKey, queryFn: () => listPreviews({ workspaceId }), enabled: !isBot, refetchInterval: 5_000 });
+
+  const startMut = useMutation({
+    mutationFn: (guestPort: number) => startPreview({ workspaceId, guestPort }),
+    onSuccess: ({ preview }) => {
+      toast.show(`Forwarding :${preview.guestPort} → ${preview.url}`, { variant: "success" });
+      void queryClient.invalidateQueries({ queryKey });
+      navigation?.openBrowser?.({ url: preview.url, workspaceId, serverId: host.id });
+    },
+    onError: (err) => toast.error(errMsg(err)),
+  });
+
+  const stopMut = useMutation({
+    mutationFn: (id: string) => stopPreview({ id }),
+    onSuccess: () => {
+      toast.show("Preview tunnel stopped", { variant: "info" });
+      void queryClient.invalidateQueries({ queryKey });
+    },
+    onError: (err) => toast.error(errMsg(err)),
+  });
+
+  const launchPort = (port: number) => {
+    if (!Number.isInteger(port) || port < 1 || port > 65535) { toast.error("Port must be between 1 and 65535."); return; }
+    startMut.mutate(port);
+  };
+
+  if (isBot) {
+    return (
+      <View style={{ flex: 1, backgroundColor: c.surface0, padding: 16 }}>
+        <Text style={{ color: c.foregroundMuted, fontSize: 13 }}>HTTP previews are available on Worker workspaces.</Text>
+      </View>
+    );
+  }
+
+  const previews = query.data?.previews ?? [];
+
+  return (
+    <View style={{ flex: 1, backgroundColor: c.surface0 }}>
+      <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: 14, gap: 14 }}>
+        <View style={{ gap: 8 }}>
+          <Text style={{ color: c.foreground, fontSize: 13, fontWeight: "600" }}>Forward microVM port</Text>
+          <View style={{ flexDirection: "row", gap: 8, alignItems: "center" }}>
+            <View style={{ flex: 1 }}>
+              <TextInput
+                value={portInput}
+                onChangeText={setPortInput}
+                placeholder="3000"
+                placeholderTextColor={c.foregroundMuted}
+                keyboardType="numeric"
+                style={textInputStyle(c)}
+              />
+            </View>
+            <PillButton c={c} icon="Play" label={startMut.isPending ? "Starting…" : "Forward"} variant="primary" disabled={startMut.isPending} onPress={() => launchPort(Number(portInput.trim()))} />
+          </View>
+          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+            {COMMON_PREVIEW_PORTS.map((p) => (
+              <PillButton
+                key={p}
+                c={c}
+                label={`:${p}`}
+                variant="surface"
+                size="xs"
+                disabled={startMut.isPending}
+                onPress={() => { setPortInput(String(p)); launchPort(p); }}
+              />
+            ))}
+          </View>
+        </View>
+
+        <View style={{ gap: 8 }}>
+          <Text style={{ color: c.foregroundMuted, fontSize: 12, fontWeight: "500" }}>Active previews ({previews.length})</Text>
+          <Text style={{ color: c.foregroundMuted, fontSize: 11 }}>
+            Closing the Browser tab or Desktop does not stop a tunnel. Stop it here when done; an active preview keeps its worker awake.
+          </Text>
+          {previews.length === 0 ? (
+            <View style={cardStyle(c)}>
+              <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>
+                Start a dev server inside the microVM (binding 127.0.0.1 or 0.0.0.0), then forward its port here to open it in Paseo's Browser tab.
+              </Text>
+            </View>
+          ) : (
+            previews.map((item) => (
+              <View key={item.id} style={{ ...cardStyle(c), padding: 10, gap: 8 }}>
+                <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
+                  <Text style={{ color: c.foreground, fontSize: 13, fontWeight: "600" }}>{item.url}</Text>
+                  <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>guest :{item.guestPort}</Text>
+                </View>
+                <View style={{ flexDirection: "row", gap: 8 }}>
+                  {navigation?.openBrowser ? (
+                    <PillButton c={c} icon="Globe" label="Open" variant="primary" size="xs" onPress={() => navigation.openBrowser?.({ url: item.url, workspaceId, serverId: host.id })} />
+                  ) : null}
+                  <PillButton
+                    c={c}
+                    icon="Copy"
+                    label="Copy"
+                    variant="secondary"
+                    size="xs"
+                    onPress={async () => {
+                      try { await copyText(item.url); toast.show(`Copied ${item.url}`, { variant: "info" }); }
+                      catch { toast.error("Could not copy URL"); }
+                    }}
+                  />
+                  <PillButton c={c} icon="Square" label="Stop" variant="dangerText" size="xs" disabled={stopMut.isPending} onPress={() => stopMut.mutate(item.id)} />
+                </View>
+              </View>
+            ))
+          )}
+        </View>
+      </ScrollView>
+    </View>
+  );
+}
+
+function ProjectsSidebarItem({ currentScreen, openScreen }: PluginSidebarItemProps) {
+  return (
+    <SidebarRow
+      icon="FolderGit2"
+      active={currentScreen?.screenId === "projects"}
+      onPress={() => openScreen({ screenId: "projects" })}
+    />
+  );
+}
+
+function ProjectsScreen({ theme, host, layout }: PluginScreenProps) {
+  const c = theme.colors;
+  const toast = useToast();
+  const queryClient = useQueryClient();
+  const listProjects = useRpc(listProjectsRpc);
+  const importProject = useRpc(importProjectRpc);
+  const syncProjects = useRpc(syncProjectsRpc);
+  const deleteProject = useRpc(deleteProjectRpc);
+
+  const [filter, setFilter] = useState("all");
+  const [importOpen, setImportOpen] = useState(false);
+  const [source, setSource] = useState("public");
+  const [target, setTarget] = useState("");
+  const [importError, setImportError] = useState<string | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<string | null>(null);
+  const [syncingId, setSyncingId] = useState<string | null>(null);
+
+  const queryKey = ["devbox-projects", host.id];
+  const query = useQuery({ queryKey, queryFn: () => listProjects({}) });
+
+  const forges = query.data?.forges ?? [];
+  const projects = query.data?.projects ?? [];
+  const sources = useMemo(() => [...forges, "public"], [forges]);
+
+  const sourceInitialized = useRef(false);
+  useEffect(() => {
+    if (!sourceInitialized.current && forges.length > 0) {
+      sourceInitialized.current = true;
+      setSource(forges[0]);
+    }
+  }, [forges]);
+
+  const filterTabs = useMemo(
+    () => ["all", ...Array.from(new Set([...forges, ...projects.map((p) => p.forge)]))],
+    [forges, projects],
+  );
+  const visibleProjects = useMemo(
+    () => (filter === "all" ? projects : projects.filter((p) => p.forge === filter)),
+    [filter, projects],
+  );
+
+  const openImportModal = () => {
+    setImportError(null);
+    if (forges.length > 0 && !sources.includes(source)) setSource(forges[0]);
+    setImportOpen(true);
+  };
+
+  const importMut = useMutation({
+    mutationFn: () => (source === "public" ? importProject({ url: target.trim() }) : importProject({ forge: source, repo: target.trim() })),
+    onSuccess: (res) => {
+      setTarget("");
+      setImportError(null);
+      setImportOpen(false);
+      toast.show(`Imported ${res.path.split("/").slice(-3).join("/")}`, { variant: "success" });
+      void queryClient.invalidateQueries({ queryKey });
+    },
+    onError: (err) => setImportError(errMsg(err)),
+  });
+
+  const syncMut = useMutation({
+    mutationFn: (project?: string) => { setSyncingId(project ?? "__all__"); return syncProjects(project ? { project } : {}); },
+    onSuccess: ({ results }) => {
+      setSyncingId(null);
+      const failed = results.filter((r) => !r.ok);
+      if (failed.length > 0) toast.error(failed.map((r) => `${r.project}: ${r.error ?? "sync failed"}`).join(" · "));
+      else if (results.length === 1) toast.show(`Synced ${results[0].project} (${results[0].sha ?? "ok"})`, { variant: "success" });
+      else if (results.length > 1) toast.show(`Synced ${results.length} projects`, { variant: "success" });
+      else toast.show("No projects to sync", { variant: "info" });
+      void queryClient.invalidateQueries({ queryKey });
+    },
+    onError: (err) => { setSyncingId(null); toast.error(errMsg(err)); },
+  });
+
+  const deleteMut = useMutation({
+    mutationFn: (project: string) => deleteProject({ project }),
+    onSuccess: (res) => {
+      setDeleteTarget(null);
+      toast.show(`Deleted ${res.deleted}`, { variant: "success" });
+      void queryClient.invalidateQueries({ queryKey });
+    },
+    onError: (err) => toast.error(errMsg(err)),
+  });
+
+  const handleCopyBotPath = async (id: string) => {
+    try { await copyText(`/projects/${id}`); toast.show(`Copied /projects/${id}`, { variant: "info" }); }
+    catch { toast.error("Could not copy path to clipboard"); }
+  };
+
+  const pad = layout.compact ? 14 : 24;
+  const busy = importMut.isPending || syncMut.isPending || deleteMut.isPending;
+
+  return (
+    <View style={{ flex: 1, backgroundColor: c.surface0 }}>
+      <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: pad, gap: 16 }}>
+        <View style={{ flexDirection: layout.compact ? "column" : "row", justifyContent: "space-between", alignItems: layout.compact ? "stretch" : "center", gap: 12 }}>
+          <View style={{ flexDirection: "row", alignItems: "center", alignSelf: "flex-start", backgroundColor: c.surface1, borderColor: c.border, borderWidth: 1, borderRadius: 999, padding: 3, gap: 2 }}>
+            {filterTabs.map((tab) => {
+              const active = filter === tab;
+              return (
+                <Pressable
+                  key={tab}
+                  accessibilityRole="button"
+                  onPress={() => setFilter(tab)}
+                  style={{ backgroundColor: active ? c.surface2 : "transparent", paddingHorizontal: 14, paddingVertical: 5, borderRadius: 999 }}
+                >
+                  <Text style={{ color: active ? c.foreground : c.foregroundMuted, fontSize: 13, fontWeight: active ? "600" : "500" }}>
+                    {tab === "all" ? "All" : tab === "public" ? "Public" : tab}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </View>
+
+          <View style={{ flexDirection: "row", alignItems: "center", justifyContent: layout.compact ? "flex-end" : "flex-start", gap: 8 }}>
+            <PillButton c={c} icon="RefreshCw" label={syncingId === "__all__" ? "Syncing…" : "Sync all"} variant="outline" disabled={busy || projects.length === 0} onPress={() => syncMut.mutate(undefined)} />
+            <PillButton c={c} icon="Plus" label="Import project" variant="surface" disabled={busy} onPress={openImportModal} />
+          </View>
+        </View>
+
+        {query.isLoading ? (
+          <View style={{ borderColor: c.border, borderWidth: 1, borderRadius: 12, padding: 24, alignItems: "center" }}>
+            <Text style={{ color: c.foregroundMuted, fontSize: 13 }}>Loading projects…</Text>
+          </View>
+        ) : visibleProjects.length === 0 ? (
+          <View style={{ borderColor: c.border, borderWidth: 1, borderRadius: 12, padding: 32, alignItems: "center", gap: 10 }}>
+            <Icon name="FolderGit2" size={24} color={c.foregroundMuted} />
+            <Text style={{ color: c.foreground, fontSize: 14, fontWeight: "600" }}>
+              {projects.length === 0 ? "No projects imported yet" : `No ${filter} projects`}
+            </Text>
+            <Text style={{ color: c.foregroundMuted, fontSize: 13, textAlign: "center" }}>
+              Imported repos are cloned via git-broker and mounted read-only at /projects for bots.
+            </Text>
+            {projects.length === 0 ? <PillButton c={c} icon="Plus" label="Import project" variant="surface" onPress={openImportModal} /> : null}
+          </View>
+        ) : (
+          <View style={{ gap: 10 }}>
+            {visibleProjects.map((p) => {
+              const isDeclaredForge = p.forge !== "public";
+              return (
+                <View
+                  key={p.id}
+                  style={{
+                    backgroundColor: c.surface0,
+                    borderColor: c.border,
+                    borderWidth: 1,
+                    borderRadius: 12,
+                    paddingHorizontal: 16,
+                    paddingVertical: 14,
+                    flexDirection: layout.compact ? "column" : "row",
+                    alignItems: layout.compact ? "stretch" : "center",
+                    justifyContent: "space-between",
+                    gap: 12,
+                  }}
+                >
+                  <View style={{ flex: 1, flexDirection: "row", alignItems: "flex-start", gap: 12 }}>
+                    <View style={{ paddingTop: 2 }}>
+                      <Icon name={isDeclaredForge ? "FolderGit2" : "Globe"} size={16} color={c.foregroundMuted} />
+                    </View>
+                    <View style={{ flex: 1, gap: 3 }}>
+                      <Text numberOfLines={1} style={{ color: c.foreground, fontSize: 14, fontWeight: "600" }}>{p.repo}</Text>
+                      <Text numberOfLines={1} style={{ color: c.foregroundMuted, fontSize: 13 }}>/projects/{p.id}</Text>
+                      <Text numberOfLines={1} style={{ color: c.foregroundMuted, fontSize: 12 }}>
+                        {host.label} · {p.branch || "HEAD"} · {p.sha || "?"}
+                      </Text>
+                    </View>
+                  </View>
+
+                  <View style={{ flexDirection: "row", alignItems: "center", justifyContent: layout.compact ? "flex-end" : "flex-start", gap: 8 }}>
+                    <View style={{ backgroundColor: c.surface1, borderColor: c.border, borderWidth: 1, borderRadius: 999, paddingHorizontal: 10, paddingVertical: 3 }}>
+                      <Text style={{ color: isDeclaredForge ? c.statusSuccess : c.foregroundMuted, fontSize: 12, fontWeight: "500" }}>{p.forge}</Text>
+                    </View>
+                    <PillButton c={c} icon="Copy" variant="outline" accessibilityLabel={`Copy /projects/${p.id}`} onPress={() => void handleCopyBotPath(p.id)} />
+                    <PillButton c={c} icon="RefreshCw" label={syncingId === p.id ? "Syncing…" : "Sync"} variant="surface" size="xs" disabled={busy} onPress={() => syncMut.mutate(p.id)} />
+                    <PillButton c={c} icon="Trash2" variant="outline" accessibilityLabel={`Delete ${p.id}`} disabled={busy} onPress={() => setDeleteTarget(p.id)} />
+                  </View>
+                </View>
+              );
+            })}
+          </View>
+        )}
+      </ScrollView>
+
+      <Modal
+        title="Import project"
+        open={importOpen}
+        onOpenChange={(next) => { if (!importMut.isPending) { setImportOpen(next); if (!next) setImportError(null); } }}
+      >
+        <Modal.Content>
+          <View style={{ gap: 16 }}>
+            <View style={{ gap: 6 }}>
+              <Text style={{ color: c.foreground, fontSize: 13, fontWeight: "500" }}>Source</Text>
+              <View style={{ flexDirection: "row", flexWrap: "wrap", backgroundColor: c.surface1, borderColor: c.border, borderWidth: 1, borderRadius: 10, padding: 3, gap: 4 }}>
+                {sources.map((s) => {
+                  const active = source === s;
+                  return (
+                    <Pressable
+                      key={s}
+                      accessibilityRole="button"
+                      disabled={importMut.isPending}
+                      onPress={() => { setSource(s); setImportError(null); }}
+                      style={{ flex: 1, minWidth: 100, alignItems: "center", backgroundColor: active ? c.surface2 : "transparent", borderRadius: 7, paddingVertical: 7, paddingHorizontal: 10 }}
+                    >
+                      <Text style={{ color: active ? c.foreground : c.foregroundMuted, fontSize: 13, fontWeight: active ? "600" : "500" }}>
+                        {s === "public" ? "Public HTTPS" : s}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+            </View>
+
+            <View style={{ gap: 6 }}>
+              <Text style={{ color: c.foreground, fontSize: 13, fontWeight: "500" }}>
+                {source === "public" ? "Repository URL" : "Repository"}
+              </Text>
+              <TextInput
+                value={target}
+                onChangeText={(text) => { setTarget(text); if (importError) setImportError(null); }}
+                placeholder={source === "public" ? "https://github.com/owner/repo.git" : "Owner/repo"}
+                placeholderTextColor={c.foregroundMuted}
+                autoCapitalize="none"
+                autoCorrect={false}
+                editable={!importMut.isPending}
+                onSubmitEditing={() => { if (target.trim() && !importMut.isPending) importMut.mutate(); }}
+                style={textInputStyle(c, 14)}
+              />
+              <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>
+                {source === "public"
+                  ? "Cloned over HTTPS (no forge keys) into /projects/public/<owner>/<name> and registered in Paseo."
+                  : `Cloned via git-broker into /projects/${source}/<owner>/<name> (read-only for bots) and registered in Paseo.`}
+              </Text>
+            </View>
+
+            {importError ? (
+              <View style={cardStyle(c, c.statusDanger)}>
+                <Text style={{ color: c.statusDanger, fontSize: 13 }}>{importError}</Text>
+              </View>
+            ) : null}
+
+            <View style={{ flexDirection: "row", gap: 10, marginTop: 4 }}>
+              <PillButton c={c} label="Cancel" variant="secondary" size="md" flex disabled={importMut.isPending} onPress={() => { setImportOpen(false); setImportError(null); }} />
+              <PillButton c={c} label={importMut.isPending ? "Importing…" : "Import project"} variant="primary" size="md" flex disabled={importMut.isPending || !target.trim()} onPress={() => importMut.mutate()} />
+            </View>
+          </View>
+        </Modal.Content>
+      </Modal>
+
+      <Modal title="Delete project" open={deleteTarget !== null} onOpenChange={(next) => { if (!deleteMut.isPending && !next) setDeleteTarget(null); }}>
+        <Modal.Content>
+          <View style={{ gap: 16 }}>
+            <Text style={{ color: c.foreground, fontSize: 14 }}>
+              Delete <Text style={{ fontWeight: "600" }}>{deleteTarget}</Text> from this Devbox?
+            </Text>
+            <Text style={{ color: c.foregroundMuted, fontSize: 13 }}>
+              This removes the local /projects mirror on the VM and deletes the project and its workspaces from Paseo. The remote repository on your forge is untouched.
+            </Text>
+            <View style={{ flexDirection: "row", gap: 10, marginTop: 4 }}>
+              <PillButton c={c} label="Cancel" variant="secondary" size="md" flex disabled={deleteMut.isPending} onPress={() => setDeleteTarget(null)} />
+              <PillButton c={c} label={deleteMut.isPending ? "Deleting…" : "Delete project"} variant="danger" size="md" flex disabled={deleteMut.isPending || !deleteTarget} onPress={() => deleteTarget && deleteMut.mutate(deleteTarget)} />
+            </View>
+          </View>
+        </Modal.Content>
+      </Modal>
+    </View>
+  );
+}
+
+export default function contribute(client: PluginClientContext) {
+  const openPreview = (workspaceId: string) => {
+    const wl = client.workspaceLayout(workspaceId);
+    wl.open({ panelId: "preview" }, { placement: { type: "explorer" } });
+    wl.explorer.show();
+  };
+
+  const disposers = [
+    client.addNewWorkspaceItem({ id: "sandbox-profile", Component: SandboxProfileField }),
+    ...(LAN_ENABLED
+      ? [
+          client.addNewWorkspaceItem({ id: "lan-scope", Component: LanScopeField }),
+          client.addChatFooterItem({ id: "lan-approval", Component: LanApprovalFooter }),
+        ]
+      : []),
+    client.addComposerItem({ id: "ask-questions", Component: AskQuestionsToggle }),
+    client.addWorkspaceRowBadgeItem({ id: "sandbox-profile-badge", title: "Sandbox profile", icon: "Shield", Component: SandboxProfileBadge }),
+    client.addWorkspacePanel({ id: "preview", title: "Preview", icon: "Globe", locations: ["explorer", "workspace"], Component: PreviewPanel }),
+    client.addCommandCenterItem({
+      id: "open-preview",
+      title: "Open HTTP Preview",
+      icon: "Globe",
+      keywords: ["preview", "port", "tunnel", "http", "forward", "browser"],
+      context: "workspace",
+      onSelect({ workspace }) { openPreview(workspace.id); },
+    }),
+    client.addScreen({ id: "projects", title: "Projects", Component: ProjectsScreen }),
+    client.addSidebarFooterItem({ id: "projects", title: "Projects", Component: ProjectsSidebarItem }),
+  ];
+
+  const headerButtons = new Map<string, { remove(): void }>();
+  let disposed = false;
+  let unsubscribeWorkspaces: (() => void) | null = null;
+  let releaseSubscription: (() => Promise<void>) | null = null;
+
+  type WsLike = { id: string; workspaceDirectory?: string; directory?: string; archivingAt?: string | null };
+  const syncPreviewButton = (ws: WsLike) => {
+    if (disposed) return;
+    const dir = ws.workspaceDirectory ?? ws.directory ?? "";
+    const isWorker = dir.startsWith(WORK_PREFIX) && !dir.startsWith(BOT_PREFIX) && !ws.archivingAt;
+    if (isWorker) {
+      if (!headerButtons.has(ws.id)) {
+        headerButtons.set(
+          ws.id,
+          client.addHeaderButton({
+            id: "preview",
+            workspaceId: ws.id,
+            button: {
+              title: "HTTP Preview",
+              icon: "Globe",
+              label: "Preview",
+              behavior: { kind: "action", onPress() { openPreview(ws.id); } },
+            },
+          }),
+        );
+      }
+    } else {
+      headerButtons.get(ws.id)?.remove();
+      headerButtons.delete(ws.id);
+    }
+  };
+
+  const applySnapshot = (entries: WsLike[]) => {
+    const seen = new Set<string>();
+    for (const entry of entries) { seen.add(entry.id); syncPreviewButton(entry); }
+    for (const [id, handle] of headerButtons.entries()) {
+      if (!seen.has(id)) { handle.remove(); headerButtons.delete(id); }
+    }
+  };
+
+  void client.paseo.workspaces
+    .list({ subscribe: {} })
+    .then((res) => {
+      if (disposed) { void res.subscription?.release().catch(() => {}); return; }
+      applySnapshot(res.entries ?? []);
+      if (res.subscription) {
+        releaseSubscription = () => res.subscription!.release();
+        unsubscribeWorkspaces = res.subscription.subscribe({
+          snapshot: (snap) => applySnapshot(snap.entries ?? []),
+          update: (message) => {
+            if (message.type !== "workspace_update") return;
+            if (message.payload.kind === "upsert") syncPreviewButton(message.payload.workspace);
+            else if (message.payload.kind === "remove") {
+              headerButtons.get(message.payload.id)?.remove();
+              headerButtons.delete(message.payload.id);
+            }
+          },
+        });
+      }
+    })
+    .catch(() => {});
+
+  return () => {
+    disposed = true;
+    unsubscribeWorkspaces?.();
+    void releaseSubscription?.().catch(() => {});
+    for (const handle of headerButtons.values()) handle.remove();
+    headerButtons.clear();
+    for (const dispose of disposers) dispose();
+  };
+}

@@ -8,13 +8,14 @@ ENV DEBIAN_FRONTEND=noninteractive
 # Base system and Docker daemon (per-workspace storage via msb --mount-owned).
 RUN apt-get update -qq \
  && apt-get install -y -qq --no-install-recommends \
-      bash ca-certificates coreutils curl fd-find file git git-lfs gnupg jq less \
+      bash ca-certificates coreutils curl fd-find file git git-lfs gnupg iputils-ping jq less libcap2-bin \
       openssh-client procps python3 python3-venv python3-pip \
       ripgrep unzip nano xz-utils build-essential make \
       docker.io containerd iptables \
  && apt-get clean \
  && rm -rf /var/lib/apt/lists/* \
  && ln -sf /usr/bin/fdfind /usr/local/bin/fd \
+ && setcap -r /usr/bin/ping \
  && git lfs install --system --skip-repo \
  && mkdir -p /root/.ssh /workspace \
  && chmod 700 /root/.ssh
@@ -80,17 +81,15 @@ RUN set -eu; : "${PI_REFRESH}"; \
  && printf '#!/bin/sh\ncase "${1:-}" in install|remove|update|list|config|--version|-v|--help|-h) exec /usr/local/bin/pi-real "$@" ;; esac\nif [ "${DEVBOX_NO_ASK_USER:-0}" != "1" ] && [ -d /opt/pi-ask-user/node_modules/@juicesharp/rpiv-ask-user-question ]; then\n  exec /usr/local/bin/pi-real --extension /opt/pi-ask-user/node_modules/@juicesharp/rpiv-ask-user-question "$@"\nfi\nexec /usr/local/bin/pi-real "$@"\n' > /usr/local/bin/pi \
  && chmod 0755 /usr/local/bin/pi
 
-# Pi targets host.microsandbox.internal (host inference gateway); verify-tools checks the image.
-COPY models.json /root/.pi/agent/models.json
+# Pi models.json is mounted read-only from /etc/devbox/pi-models.json at microVM creation.
 COPY devbox-warmup.sh /usr/local/bin/devbox-warmup
 COPY verify-tools.sh /usr/local/bin/verify-tools
 COPY virtiofs-xattr-shim.c /tmp/virtiofs-xattr-shim.c
 RUN gcc -shared -fPIC -O2 /tmp/virtiofs-xattr-shim.c -o /usr/local/lib/virtiofs-xattr-shim.so -ldl \
  && rm -f /tmp/virtiofs-xattr-shim.c \
  && printf '#!/bin/sh\nexec env LD_PRELOAD=/usr/local/lib/virtiofs-xattr-shim.so /bin/ls "$@"\n' > /usr/local/bin/ls \
- && chmod 0600 /root/.pi/agent/models.json \
  && chmod 0755 /usr/local/bin/devbox-warmup /usr/local/bin/verify-tools /usr/local/bin/ls \
- && install -m 0600 /tmp/settings.json /root/.pi/agent/settings.json \
+ && install -D -m 0600 /tmp/settings.json /root/.pi/agent/settings.json \
  && rm -f /tmp/settings.json \
  && git config --system init.defaultBranch main \
  && git config --system pull.rebase false \

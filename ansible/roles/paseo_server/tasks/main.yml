@@ -224,16 +224,24 @@
     - { path: "{{ paseo_server_user_home }}/.pi/agent", mode: '0700' }
   when: paseo_server_enabled | default(false)
 
-- name: Deploy host-side Pi gateway configuration for catalog discovery
+- name: Deploy host-side Pi models catalog from inference_gateway_models
   ansible.builtin.template:
-    src: "{{ item.src }}"
-    dest: "{{ paseo_server_user_home }}/.pi/agent/{{ item.dest }}"
+    src: pi-models.json.j2
+    dest: "{{ paseo_server_user_home }}/.pi/agent/models.json"
     owner: "{{ paseo_server_user }}"
     group: "{{ paseo_server_user }}"
     mode: '0600'
-  loop:
-    - { src: host-pi-models.json.j2, dest: models.json }
-    - { src: host-pi-settings.json.j2, dest: settings.json }
+  vars:
+    pi_models_base_url: "http://127.0.0.1:{{ inference_gateway_port | default(4000) }}/v1"
+  when: paseo_server_enabled | default(false)
+
+- name: Deploy host-side Pi gateway settings for catalog discovery
+  ansible.builtin.template:
+    src: host-pi-settings.json.j2
+    dest: "{{ paseo_server_user_home }}/.pi/agent/settings.json"
+    owner: "{{ paseo_server_user }}"
+    group: "{{ paseo_server_user }}"
+    mode: '0600'
   when: paseo_server_enabled | default(false)
 
 # Deep-merge Ansible-managed keys into config.json (Ansible wins; UI settings preserved).
@@ -312,12 +320,13 @@
     mode: '0755'
   loop:
     - "{{ paseo_server_plugin_dir }}"
+    - "{{ paseo_server_plugin_dir }}/server"
     - "{{ paseo_server_plugin_dir }}/shared"
   when: paseo_server_enabled | default(false)
 
-- name: Deploy the paseo-msb plugin manifest, shared contracts, client UI, and server hooks
-  ansible.builtin.template:
-    src: "paseo-msb/{{ item }}.j2"
+- name: Deploy the paseo-msb plugin source files
+  ansible.builtin.copy:
+    src: "paseo-msb/{{ item }}"
     dest: "{{ paseo_server_plugin_dir }}/{{ item }}"
     owner: root
     group: root
@@ -325,8 +334,23 @@
   loop:
     - paseo-plugin.json
     - shared/projects.ts
+    - shared/lan.ts
+    - shared/previews.ts
     - index.client.tsx
     - index.server.ts
+  when: paseo_server_enabled | default(false)
+  notify: Reload paseo-msb plugin
+
+- name: Deploy the generated paseo-msb plugin runtime configuration
+  ansible.builtin.template:
+    src: "paseo-msb/{{ item }}.j2"
+    dest: "{{ paseo_server_plugin_dir }}/{{ item }}"
+    owner: root
+    group: root
+    mode: '0644'
+  loop:
+    - server/config.ts
+    - shared/config.ts
   when: paseo_server_enabled | default(false)
   notify: Reload paseo-msb plugin
 

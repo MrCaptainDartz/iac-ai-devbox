@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Paseo Launch-wrap bridge into a msb microVM over loopback SSH (Ansible Managed).
+# Paseo Launch-wrap bridge into a msb microVM over loopback SSH.
 import io
 import json
 import os
@@ -72,7 +72,7 @@ def filter_mcp_map(servers: dict) -> dict:
 
 
 def strip_paseo_entries_from_js(text: str) -> str:
-    # Balanced JSON scan handles multiple Object.entries({...}) and values containing `})`.
+    # Balanced scan handles repeated Object.entries({...}) calls and `})` inside values.
     marker, decoder, out, pos = "Object.entries(", json.JSONDecoder(), [], 0
     while True:
         idx = text.find(marker, pos)
@@ -190,6 +190,18 @@ def main() -> None:
 
     if mode == "agent":
         sync_temp_paths_to_guest(port, collect_host_temp_paths(args), sandbox_mode)
+
+    # Record activity outside the guest-mounted sessions tree.
+    if sessions_dir and sessions_dir != "-":
+        activity_dir = os.path.join(os.path.dirname(sessions_dir), "activity")
+        if os.path.isdir(activity_dir):
+            try:
+                marker = os.path.join(activity_dir, ".paseo_active")
+                with open(marker, "a"):
+                    pass
+                os.utime(marker, None)
+            except OSError:
+                pass
 
     guest_cmd, guest_args = rewrite_guest_command(mode, cmd, args, sessions_dir)
     env_assigns = [f"{k}={os.environ[k]}" for k in SAFE_ENV_KEYS if os.environ.get(k)]

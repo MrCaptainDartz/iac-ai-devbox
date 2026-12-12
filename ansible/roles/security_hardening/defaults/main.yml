@@ -13,13 +13,6 @@ security_hardening_ssh_client_alive_count_max: 2
 security_hardening_sysctl_enabled: true
 security_hardening_coredumps_disabled: true
 security_hardening_unattended_upgrades_enabled: true
-security_hardening_fail2ban_enabled: true
-security_hardening_fail2ban_ignoreip: "127.0.0.1/8 ::1"
-security_hardening_kernel_blacklist_enabled: true
 security_hardening_umask_enabled: true
-security_hardening_auditd_enabled: true
 security_hardening_journald_limit: "500M"
-security_hardening_unused_services_disabled: true
-security_hardening_password_policy_enabled: false
-security_hardening_pwquality_enabled: true
 security_hardening_apparmor_enabled: true

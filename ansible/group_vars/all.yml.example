@@ -7,7 +7,6 @@ dev_name: "paseo"
 sandbox_user_name: "devbox"
 dev_ssh_keys: []
 ssh_allow_tcp_forwarding: false
-security_hardening_fail2ban_ignoreip: "127.0.0.1/8 ::1"
 
 dev_egress_filter_enabled: true
 dev_egress_loopback_extra_ports: []
@@ -18,8 +17,10 @@ paseo_server_hostnames:
   - "devbox.local"
 
 devbox_msb_enabled: true
-devbox_workspace_max_sandboxes: 8
-# Per-microVM resource limits (defaults shown):
+devbox_workspace_max_sandboxes: 12
+devbox_workspace_lan_enabled: true
+devbox_workspace_idle_stop_hours: 4
+# Optional resource overrides (defaults shown):
 # devbox_workspace_cpus: 4
 # devbox_workspace_bot_cpus: 2
 # devbox_workspace_memory_mb: 4096
@@ -31,13 +32,12 @@ devbox_git_user_email: "devbox-agent@local"
 # Nightly rebuild of devbox/workspace:1 to pull latest Pi & extensions:
 # workspace_image_refresh_enabled: true
 # workspace_image_refresh_calendar: "*-*-* 04:00:00"
+# Workspace SSH and HTTP preview endpoints stay strictly on loopback.
 devbox_workspace_ssh_host: "127.0.0.1"
 devbox_workspace_ssh_port_base: 2300
 devbox_workspace_ssh_port_span: 100
-devbox_workspace_ssh_ports: >-
-  {{ range(devbox_workspace_ssh_port_base | int,
-           (devbox_workspace_ssh_port_base | int) + (devbox_workspace_ssh_port_span | int))
-     | map('string') | list }}
+devbox_workspace_preview_port_base: 2400
+devbox_workspace_preview_port_span: 100
 
 system_timezone_value: "Europe/Paris"
 essential_packages_extra: []
@@ -53,6 +53,7 @@ inference_gateway_enabled: true
 inference_gateway_port: 4000
 inference_gateway_upstream_url: "http://127.0.0.1:11434"
 inference_gateway_models:
+  # Optional per-model fields: name, context_window, max_tokens, reasoning, input, thinking_map, rpm, tpm.
   - alias: fast-cloud
     model: "ollama_chat/deepseek-v4.1-flash:1017-cloud"
   - alias: deep-cloud

@@ -1,0 +1,10 @@
+[Unit]
+Description=Check for idle Devbox worker microVMs every 15 minutes
+
+[Timer]
+OnBootSec=15m
+OnUnitActiveSec=15m
+Persistent=false
+
+[Install]
+WantedBy=timers.target

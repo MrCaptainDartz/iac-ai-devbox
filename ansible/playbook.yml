@@ -30,10 +30,12 @@
           - (dev_egress_loopback_extra_ports | default([]) | map('string') | intersect(['22', '53'])) | length == 0
           - (dev_egress_loopback_allowed_udp_ports | default([]) | map('string') | intersect(['22', '53'])) | length == 0
           - (inference_gateway_upstream_url | default('http://127.0.0.1:11434') | urlsplit('port') | default(11434, true) | string) not in ['22', '53']
+          - ((devbox_workspace_ssh_port_span | default(100) | int) == 0) or ((devbox_workspace_ssh_port_base | default(2300) | int) > 53)
+          - ((devbox_workspace_preview_port_span | default(100) | int) == 0) or ((devbox_workspace_preview_port_base | default(2400) | int) > 53)
         fail_msg: >-
           Port 22 (the host's sshd) and port 53 (name resolution) are never doors for the agent zone:
           remove them from dev_egress_loopback_extra_ports, dev_egress_loopback_allowed_udp_ports,
-          or the gateway upstream URL.
+          the gateway upstream URL, or the devbox workspace/preview port ranges.
       when: dev_egress_filter_enabled | default(true)
 
     - name: Check whether each forge's account key exists on the control node

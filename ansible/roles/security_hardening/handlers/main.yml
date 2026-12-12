@@ -1,19 +1,9 @@
 ---
-
 - name: Restart SSH service
   ansible.builtin.shell:
     cmd: "/usr/sbin/sshd -t && systemctl restart ssh"
-
-- name: Restart Fail2ban service
-  ansible.builtin.systemd_service:
-    name: fail2ban
-    state: restarted
 
 - name: Restart Journald service
   ansible.builtin.systemd_service:
     name: systemd-journald
     state: restarted
-
-- name: Reload Auditd rules
-  ansible.builtin.command:
-    cmd: augenrules --load

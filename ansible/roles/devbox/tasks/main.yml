@@ -13,6 +13,16 @@
     group: "{{ devbox_msb_dev_name }}"
     mode: '0750'
 
+- name: Generate guest Pi models catalog mounted read-only into every microVM
+  ansible.builtin.template:
+    src: pi-models.json.j2
+    dest: /etc/devbox/pi-models.json
+    owner: root
+    group: "{{ devbox_msb_dev_name }}"
+    mode: '0640'
+  vars:
+    pi_models_base_url: "http://host.microsandbox.internal:{{ inference_gateway_port | default(4000) }}/v1"
+
 - name: Look for each forge's API token
   ansible.builtin.stat:
     path: "{{ item.api_token_src }}"
@@ -202,13 +212,26 @@
     mode: '0755'
   when: devbox_msb_enabled | default(false)
 
-- name: Deploy the workspace endpoint unit
+- name: Deploy the idle worker auto-stop script
   ansible.builtin.template:
-    src: devbox-workspace@.service.j2
-    dest: "{{ devbox_workspace_unit_dir }}/devbox-workspace@.service"
+    src: devbox-idle-stop.j2
+    dest: /usr/local/bin/devbox-idle-stop
+    owner: root
+    group: root
+    mode: '0755'
+  when: devbox_msb_enabled | default(false)
+
+- name: Deploy the workspace endpoint and idle-stop user units
+  ansible.builtin.template:
+    src: "{{ item }}.j2"
+    dest: "{{ devbox_workspace_unit_dir }}/{{ item }}"
     owner: "{{ devbox_msb_dev_name }}"
     group: "{{ devbox_msb_dev_name }}"
     mode: '0644'
+  loop:
+    - devbox-workspace@.service
+    - devbox-idle-stop.service
+    - devbox-idle-stop.timer
   register: devbox_workspace_unit
   when: devbox_msb_enabled | default(false)
 
@@ -230,6 +253,18 @@
   when:
     - devbox_msb_enabled | default(false)
     - devbox_workspace_unit.changed | default(false)
+
+- name: Enable or disable the idle worker auto-stop timer
+  ansible.builtin.systemd_service:
+    name: devbox-idle-stop.timer
+    scope: user
+    enabled: "{{ (devbox_workspace_idle_stop_hours | default(4) | int) > 0 }}"
+    state: "{{ 'started' if (devbox_workspace_idle_stop_hours | default(4) | int) > 0 else 'stopped' }}"
+  become: true
+  become_user: "{{ devbox_msb_dev_name }}"
+  environment:
+    XDG_RUNTIME_DIR: "/run/user/{{ devbox_dev_uid.stdout }}"
+  when: devbox_msb_enabled | default(false)
 
 - name: Read Paseo's endpoint public key
   ansible.builtin.slurp:
